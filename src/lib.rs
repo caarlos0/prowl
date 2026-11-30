@@ -57,6 +57,7 @@ use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use uncurses::ansi::kitty::KittyKeyboardFlags;
+use uncurses::ansi::mode::Mode;
 use uncurses::buffer::{Bounded, SurfaceMut, TextBuffer};
 use uncurses::color::{Color, Profile};
 use uncurses::event::{Event, MouseButton};
@@ -1918,6 +1919,7 @@ struct Probing {
     probe: Probe,
     caps: Capabilities,
     pending: bool,
+    pending_resizes: usize,
 }
 
 impl Probing {
@@ -1928,7 +1930,25 @@ impl Probing {
             probe,
             caps,
             pending: true,
+            pending_resizes: 0,
         })
+    }
+
+    fn observe(&mut self, event: &Event) -> bool {
+        if matches!(event, Event::Resize(_)) {
+            self.pending_resizes = self.pending_resizes.saturating_sub(1);
+        }
+        let complete = self.caps.record(event);
+        if complete {
+            self.pending = false;
+        }
+        complete
+    }
+
+    fn expect_resize(&mut self, program: &Program<Stdin, Stdout>) {
+        if program.state().mode(Mode::IN_BAND_RESIZE) == Some(true) {
+            self.pending_resizes += 1;
+        }
     }
 
     /// Record `event`. Returns true when it completes the batch and the record
@@ -1939,25 +1959,23 @@ impl Probing {
         program: &mut Program<Stdin, Stdout>,
         event: &Event,
     ) -> std::io::Result<bool> {
-        if !self.caps.record(event) {
+        if !self.observe(event) {
             return Ok(false);
         }
-        self.pending = false;
         program.apply_capabilities(&self.probe, &self.caps)?;
+        self.expect_resize(program);
         Ok(true)
     }
 
     /// Read the outstanding replies for up to [`PROBE_DRAIN`] before teardown.
     fn drain(&mut self, program: &mut Program<Stdin, Stdout>) -> std::io::Result<()> {
         let deadline = Instant::now() + PROBE_DRAIN;
-        while self.pending
+        while (self.pending || self.pending_resizes > 0)
             && let Some(timeout) = deadline.checked_duration_since(Instant::now())
             && program.poll_event(Some(timeout))?
         {
             while let Some(event) = program.try_read_event()? {
-                if self.caps.record(&event) {
-                    self.pending = false;
-                }
+                self.observe(&event);
             }
         }
         Ok(())
@@ -3255,6 +3273,7 @@ impl<'a> App<'a> {
     #[cfg(unix)]
     fn resume_after_suspend(&mut self) -> Result<()> {
         self.program.resume()?;
+        self.probing.expect_resize(&self.program);
         self.report_resume();
         Ok(())
     }

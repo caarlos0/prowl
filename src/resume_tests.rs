@@ -27,6 +27,8 @@ fn lifecycle() {
         ("resume", 2, 0),
         ("capabilities", 1, 0),
         ("drain-capabilities", 1, 0),
+        ("quit-before-resize", 1, 1),
+        ("resume-before-resize", 2, 1),
         ("apple-color", 1, 0),
         ("signal", 1, 0),
         ("error", 1, 0),
@@ -133,13 +135,22 @@ fn child_output(case: &str) -> String {
     let mut child = command.spawn().unwrap();
     drop(command);
     let mut bytes = Vec::new();
-    if case == "drain-capabilities" {
-        while !bytes.ends_with(b"\x1b[c") {
-            let mut byte = [0];
-            master.read_exact(&mut byte).unwrap();
-            bytes.push(byte[0]);
-        }
+    if matches!(
+        case,
+        "drain-capabilities" | "quit-before-resize" | "resume-before-resize"
+    ) {
+        read_until(&mut master, &mut bytes, b"\x1b[c");
         master.write_all(b"\x1b[?2048;2$y\x1b[?62;1c").unwrap();
+        if case == "quit-before-resize" {
+            master.write_all(b"q").unwrap();
+        } else if case == "resume-before-resize" {
+            read_until(&mut master, &mut bytes, b"\x1b[?2048h");
+            master.write_all(b"\x1b[48;24;100;0;0t").unwrap();
+        }
+        if case != "drain-capabilities" {
+            read_until(&mut master, &mut bytes, b"DRAIN_RESIZE_TEST");
+            master.write_all(b"\x1b[48;24;100;0;0t").unwrap();
+        }
     }
     match master.read_to_end(&mut bytes) {
         Ok(_) => {}
@@ -150,6 +161,14 @@ fn child_output(case: &str) -> String {
     let output = String::from_utf8_lossy(&bytes).into_owned();
     assert!(status.success(), "{case}: {status}, {output:?}");
     output
+}
+
+fn read_until(master: &mut std::fs::File, bytes: &mut Vec<u8>, marker: &[u8]) {
+    while !bytes.ends_with(marker) {
+        let mut byte = [0];
+        master.read_exact(&mut byte).unwrap();
+        bytes.push(byte[0]);
+    }
 }
 
 fn run_child(case: &str) {
@@ -166,13 +185,7 @@ fn run_child(case: &str) {
     }
     let mut app = App::start(Terminal::stdio(), &cli, &client, &repo).unwrap();
     match case {
-        "q" | "Q" | "esc" | "ctrl+c" => {
-            assert!(matches!(
-                app.handle_event(&Event::KeyPress(case.parse::<Key>().unwrap()))
-                    .unwrap(),
-                Flow::Quit
-            ));
-        }
+        "q" | "Q" | "esc" | "ctrl+c" => assert_quit(&mut app, case),
         "search" => {
             app.ui.searching = true;
             assert!(matches!(
@@ -230,6 +243,8 @@ fn run_child(case: &str) {
             assert!(app.program.screen().synchronized_output());
         }
         "drain-capabilities" => assert_drained(&mut app),
+        "quit-before-resize" => quit_before_resize(&mut app),
+        "resume-before-resize" => resume_before_resize(&mut app),
         "apple-color" => assert_apple_color(&mut app),
         "signal" => {
             TERMINATION_REQUESTED.store(true, Ordering::Release);
@@ -271,6 +286,19 @@ fn once_apple_color(repo: &Repo) {
     run_once_interactive(Terminal::stdio(), &cli, &client, repo).unwrap();
 }
 
+fn assert_drained(app: &mut App<'_>) {
+    app.probing.drain(&mut app.program).unwrap();
+    assert!(!app.probing.pending);
+}
+
+fn assert_quit(app: &mut App<'_>, key: &str) {
+    assert!(matches!(
+        app.handle_event(&Event::KeyPress(key.parse::<Key>().unwrap()))
+            .unwrap(),
+        Flow::Quit
+    ));
+}
+
 fn assert_apple_color(app: &mut App<'_>) {
     assert_eq!(app.program.screen().color_profile(), Profile::TrueColor);
     app.handle_event(&Event::PrimaryDeviceAttributes(vec![Some(1), Some(2)]))
@@ -278,9 +306,54 @@ fn assert_apple_color(app: &mut App<'_>) {
     assert_eq!(app.program.screen().color_profile(), Profile::TrueColor);
 }
 
-fn assert_drained(app: &mut App<'_>) {
+fn quit_before_resize(app: &mut App<'_>) {
+    let mut quit = false;
+    while !quit {
+        assert!(
+            app.program
+                .poll_event(Some(Duration::from_secs(2)))
+                .unwrap()
+        );
+        while let Some(event) = app.program.try_read_event().unwrap() {
+            if matches!(app.handle_event(&event).unwrap(), Flow::Quit) {
+                quit = true;
+                break;
+            }
+        }
+    }
+    drain_resize(app);
+}
+
+fn resume_before_resize(app: &mut App<'_>) {
+    while app.probing.pending || app.probing.pending_resizes > 0 {
+        assert!(
+            app.program
+                .poll_event(Some(Duration::from_secs(2)))
+                .unwrap()
+        );
+        while let Some(event) = app.program.try_read_event().unwrap() {
+            app.handle_event(&event).unwrap();
+        }
+    }
+    app.program.pause().unwrap();
+    app.resume_after_suspend().unwrap();
+    assert!(matches!(
+        app.handle_event(&Event::KeyPress("q".parse::<Key>().unwrap()))
+            .unwrap(),
+        Flow::Quit
+    ));
+    drain_resize(app);
+}
+
+fn drain_resize(app: &mut App<'_>) {
+    eprintln!("DRAIN_RESIZE_TEST");
     app.probing.drain(&mut app.program).unwrap();
-    assert!(!app.probing.pending);
+    assert!(
+        !app.program
+            .poll_event(Some(Duration::from_millis(100)))
+            .unwrap(),
+        "the resize report was not drained"
+    );
 }
 
 fn invalid_report(app: &mut App<'_>, case: &str, repo: &Repo) {

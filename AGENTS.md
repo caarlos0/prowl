@@ -439,10 +439,11 @@ enables **synchronized output**, so a frame that clears first (a resize) is
 presented atomically rather than seen half-drawn. The same query also adopts
 grapheme clustering, in-band resize, and the measured ambiguous width where the
 terminal supports them. Terminal.app true color is detected from the environment
-at startup, including for `--once`. `App::stop` reads
-outstanding replies for up to 300 ms before teardown without applying them, so
-it does not enable modes that can send more replies while the app exits. Replies
-that arrive after the wait can still reach the shell as typed input.
+at startup, including for `--once`. `App::stop` reads outstanding probe
+replies and the initial in-band resize reports expected after adoption or
+resume for up to 300 ms. It does not apply capabilities during teardown. Resize
+events have no request ID, and replies that arrive after the wait can still
+reach the shell as typed input.
 In watch mode, a `KittyKeyboardEnhancements` reply makes `handle_event` enable
 `DISAMBIGUATE_ESCAPE_CODES` through `Program::set_kitty_keyboard`, so terminals
 that support it report `Shift+Enter` separately. `Program` reapplies those flags
