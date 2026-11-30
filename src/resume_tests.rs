@@ -26,6 +26,9 @@ fn lifecycle() {
         ("mouse", 2, 0),
         ("resume", 2, 0),
         ("capabilities", 1, 0),
+        ("drain-capabilities", 1, 0),
+        ("quit-before-resize", 1, 1),
+        ("resume-before-resize", 2, 1),
         ("apple-color", 1, 0),
         ("signal", 1, 0),
         ("error", 1, 0),
@@ -35,6 +38,7 @@ fn lifecycle() {
         ("bad-token-utf8", 0, 0),
         ("no-token", 0, 0),
         ("once", 0, 0),
+        ("once-apple-color", 0, 0),
     ] {
         let output = child_output(case);
         assert_eq!(
@@ -48,6 +52,12 @@ fn lifecycle() {
             "{case}: {output:?}"
         );
         assert!(!output.contains(TOKEN), "{case}: token exposed");
+        if case == "drain-capabilities" {
+            assert!(!output.contains("\x1b[?2048h"), "{case}: {output:?}");
+        }
+        if case == "once-apple-color" {
+            assert!(output.contains("38;2;180;190;254"), "{case}: {output:?}");
+        }
         if matches!(
             case,
             "invalid" | "oversize" | "bad-token" | "bad-token-utf8"
@@ -60,6 +70,12 @@ fn lifecycle() {
         if matches!(case, "tab" | "mouse") {
             assert!(output.contains("cmV2aWV3cw=="), "{case}: {output:?}");
         }
+        // Only the watch probes the terminal; its batch ends with Primary DA.
+        assert_eq!(
+            output.contains("\x1b[c"),
+            !case.starts_with("once"),
+            "{case}: {output:?}"
+        );
     }
 }
 
@@ -108,16 +124,34 @@ fn child_output(case: &str) -> String {
             command.env("OSC7577_TOKEN", TOKEN);
         }
     }
-    if case == "apple-color" {
+    if matches!(case, "apple-color" | "once-apple-color") {
         command
             .env("TERM_PROGRAM", "Apple_Terminal")
             .env("TERM_PROGRAM_VERSION", "470")
             .env("TERM", "xterm")
-            .env_remove("COLORTERM");
+            .env_remove("COLORTERM")
+            .env_remove("NO_COLOR");
     }
     let mut child = command.spawn().unwrap();
     drop(command);
     let mut bytes = Vec::new();
+    if matches!(
+        case,
+        "drain-capabilities" | "quit-before-resize" | "resume-before-resize"
+    ) {
+        read_until(&mut master, &mut bytes, b"\x1b[c");
+        master.write_all(b"\x1b[?2048;2$y\x1b[?62;1c").unwrap();
+        if case == "quit-before-resize" {
+            master.write_all(b"q").unwrap();
+        } else if case == "resume-before-resize" {
+            read_until(&mut master, &mut bytes, b"\x1b[?2048h");
+            master.write_all(b"\x1b[48;24;100;0;0t").unwrap();
+        }
+        if case != "drain-capabilities" {
+            read_until(&mut master, &mut bytes, b"DRAIN_RESIZE_TEST");
+            master.write_all(b"\x1b[48;24;100;0;0t").unwrap();
+        }
+    }
     match master.read_to_end(&mut bytes) {
         Ok(_) => {}
         Err(error) if error.raw_os_error() == Some(libc::EIO) => {}
@@ -129,23 +163,29 @@ fn child_output(case: &str) -> String {
     output
 }
 
+fn read_until(master: &mut std::fs::File, bytes: &mut Vec<u8>, marker: &[u8]) {
+    while !bytes.ends_with(marker) {
+        let mut byte = [0];
+        master.read_exact(&mut byte).unwrap();
+        bytes.push(byte[0]);
+    }
+}
+
 fn run_child(case: &str) {
     let cli = Cli::try_parse_from(["prowl", "--no-cache"]).unwrap();
     let repo = Repo::parse("owner/project").unwrap();
     let (client, _) = github::fake::client([]);
+    if case == "once-apple-color" {
+        once_apple_color(&repo);
+        return;
+    }
     if case == "once" {
         let _ = run_once_interactive(Terminal::stdio(), &cli, &client, &repo);
         return;
     }
     let mut app = App::start(Terminal::stdio(), &cli, &client, &repo).unwrap();
     match case {
-        "q" | "Q" | "esc" | "ctrl+c" => {
-            assert!(matches!(
-                app.handle_event(&Event::KeyPress(case.parse::<Key>().unwrap()))
-                    .unwrap(),
-                Flow::Quit
-            ));
-        }
+        "q" | "Q" | "esc" | "ctrl+c" => assert_quit(&mut app, case),
         "search" => {
             app.ui.searching = true;
             assert!(matches!(
@@ -196,9 +236,16 @@ fn run_child(case: &str) {
                 setting: ModeSetting::Reset,
             })
             .unwrap();
+            // The record applies once the batch's final Primary DA reply arrives.
+            assert!(!app.program.screen().synchronized_output());
+            app.handle_event(&Event::PrimaryDeviceAttributes(vec![Some(62)]))
+                .unwrap();
             assert!(app.program.screen().synchronized_output());
         }
-        "apple-color" => assert_eq!(app.program.screen().color_profile(), Profile::TrueColor),
+        "drain-capabilities" => assert_drained(&mut app),
+        "quit-before-resize" => quit_before_resize(&mut app),
+        "resume-before-resize" => resume_before_resize(&mut app),
+        "apple-color" => assert_apple_color(&mut app),
         "signal" => {
             TERMINATION_REQUESTED.store(true, Ordering::Release);
             app.run().unwrap();
@@ -225,6 +272,88 @@ fn run_child(case: &str) {
         _ => panic!("unknown case: {case}"),
     }
     app.stop().unwrap();
+}
+
+fn once_apple_color(repo: &Repo) {
+    let cli = Cli::try_parse_from(["prowl", "--no-cache", "--once", "--view", "reviews"]).unwrap();
+    let (client, _) = github::fake::client([
+        ("GET /user".to_string(), r#"{"login":"me"}"#.to_string()),
+        (
+            "POST /graphql".to_string(),
+            r#"{"data":{"requested":{"issueCount":0,"nodes":[]},"reviewed":{"issueCount":0,"nodes":[]},"reviewedMerged":{"nodes":[]}}}"#.to_string(),
+        ),
+    ]);
+    run_once_interactive(Terminal::stdio(), &cli, &client, repo).unwrap();
+}
+
+fn assert_drained(app: &mut App<'_>) {
+    app.probing.drain(&mut app.program).unwrap();
+    assert!(!app.probing.pending);
+}
+
+fn assert_quit(app: &mut App<'_>, key: &str) {
+    assert!(matches!(
+        app.handle_event(&Event::KeyPress(key.parse::<Key>().unwrap()))
+            .unwrap(),
+        Flow::Quit
+    ));
+}
+
+fn assert_apple_color(app: &mut App<'_>) {
+    assert_eq!(app.program.screen().color_profile(), Profile::TrueColor);
+    app.handle_event(&Event::PrimaryDeviceAttributes(vec![Some(1), Some(2)]))
+        .unwrap();
+    assert_eq!(app.program.screen().color_profile(), Profile::TrueColor);
+}
+
+fn quit_before_resize(app: &mut App<'_>) {
+    let mut quit = false;
+    while !quit {
+        assert!(
+            app.program
+                .poll_event(Some(Duration::from_secs(2)))
+                .unwrap()
+        );
+        while let Some(event) = app.program.try_read_event().unwrap() {
+            if matches!(app.handle_event(&event).unwrap(), Flow::Quit) {
+                quit = true;
+                break;
+            }
+        }
+    }
+    drain_resize(app);
+}
+
+fn resume_before_resize(app: &mut App<'_>) {
+    while app.probing.pending || app.probing.pending_resizes > 0 {
+        assert!(
+            app.program
+                .poll_event(Some(Duration::from_secs(2)))
+                .unwrap()
+        );
+        while let Some(event) = app.program.try_read_event().unwrap() {
+            app.handle_event(&event).unwrap();
+        }
+    }
+    app.program.pause().unwrap();
+    app.resume_after_suspend().unwrap();
+    assert!(matches!(
+        app.handle_event(&Event::KeyPress("q".parse::<Key>().unwrap()))
+            .unwrap(),
+        Flow::Quit
+    ));
+    drain_resize(app);
+}
+
+fn drain_resize(app: &mut App<'_>) {
+    eprintln!("DRAIN_RESIZE_TEST");
+    app.probing.drain(&mut app.program).unwrap();
+    assert!(
+        !app.program
+            .poll_event(Some(Duration::from_millis(100)))
+            .unwrap(),
+        "the resize report was not drained"
+    );
 }
 
 fn invalid_report(app: &mut App<'_>, case: &str, repo: &Repo) {

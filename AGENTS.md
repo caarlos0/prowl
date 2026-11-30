@@ -429,11 +429,21 @@ re-establishes the area whatever the size, so even a same-cell-size resize
 fully clears stale column positions; inline (the loading frame, before `in_alt`)
 the reported height is the *window's*, so the managed area keeps its own height
 and follows only the width. `Program::init` does not
-probe the terminal, so `start` calls **`Probe::query_capabilities`**: event
-handling records and applies replies, and the DECRPM 2026 answer is what
+probe the terminal, so `App::start` (the watch only; interactive `--once` sends
+no queries) calls **`Probe::query_capabilities`** through `Probing`.
+`handle_event` passes every event to the record, and when the batch's final
+Primary DA reply completes it, applies it once with
+`Program::apply_capabilities` and repaints, since text measured before adoption
+keeps the old width policy. The DECRPM 2026 answer is what
 enables **synchronized output**, so a frame that clears first (a resize) is
 presented atomically rather than seen half-drawn. The same query also adopts
-grapheme clustering and in-band resize where the terminal supports them.
+grapheme clustering, in-band resize, and the measured ambiguous width where the
+terminal supports them. Terminal.app true color is detected from the environment
+at startup, including for `--once`. `App::stop` reads outstanding probe
+replies and the initial in-band resize reports expected after adoption or
+resume for up to 300 ms. It does not apply capabilities during teardown. Resize
+events have no request ID, and replies that arrive after the wait can still
+reach the shell as typed input.
 In watch mode, a `KittyKeyboardEnhancements` reply makes `handle_event` enable
 `DISAMBIGUATE_ESCAPE_CODES` through `Program::set_kitty_keyboard`, so terminals
 that support it report `Shift+Enter` separately. `Program` reapplies those flags
