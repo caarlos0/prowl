@@ -198,7 +198,7 @@ watch event loop); everything else is testable modules:
   `paint_footer`/`paint_tabs`/`paint_search_prompt`/`paint_help` write onto any
   `&mut impl TextSurface` using the surface's own `str_width` (no in-house width
   math) and `set_str` (column gaps are implicit — unpainted cells stay blank, so
-  no padding is emitted). `Cell` (text, `Style`, and optional OSC-8 link) /
+  no padding is emitted). `Cell` (text and a `uncurses::text::Pen`: style plus optional OSC-8 link) /
   `Table`, `truncate` (uncurses' width-aware truncator), and the
   responsive table layout. Tables fill the live surface width; `TITLE` is the
   largest flexible column and optional `BRANCH` is second. As width falls,

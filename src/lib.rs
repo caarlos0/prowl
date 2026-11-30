@@ -2323,7 +2323,7 @@ fn paint_commits(
             caret = Some(y);
         }
         let x = (2 + label_w - s.str_width(label) as usize) as u16;
-        let p = cell.paint(s, Position::new(x, y), &cell.text);
+        let p = s.set_str((x, y), &cell.text, cell.pen.clone());
         let p = s.set_str((p.x, y), &format!(": {value}"), None);
         if let Some(age) = age {
             let x = p.x + (value_w - s.str_width(value) as usize + 3) as u16;
