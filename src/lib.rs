@@ -1955,7 +1955,9 @@ impl Probing {
             && program.poll_event(Some(timeout))?
         {
             while let Some(event) = program.try_read_event()? {
-                self.record(program, &event)?;
+                if self.caps.record(&event) {
+                    self.pending = false;
+                }
             }
         }
         Ok(())

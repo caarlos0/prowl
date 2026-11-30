@@ -26,6 +26,7 @@ fn lifecycle() {
         ("mouse", 2, 0),
         ("resume", 2, 0),
         ("capabilities", 1, 0),
+        ("drain-capabilities", 1, 0),
         ("apple-color", 1, 0),
         ("signal", 1, 0),
         ("error", 1, 0),
@@ -48,6 +49,9 @@ fn lifecycle() {
             "{case}: {output:?}"
         );
         assert!(!output.contains(TOKEN), "{case}: token exposed");
+        if case == "drain-capabilities" {
+            assert!(!output.contains("\x1b[?2048h"), "{case}: {output:?}");
+        }
         if matches!(
             case,
             "invalid" | "oversize" | "bad-token" | "bad-token-utf8"
@@ -124,6 +128,14 @@ fn child_output(case: &str) -> String {
     let mut child = command.spawn().unwrap();
     drop(command);
     let mut bytes = Vec::new();
+    if case == "drain-capabilities" {
+        while !bytes.ends_with(b"\x1b[c") {
+            let mut byte = [0];
+            master.read_exact(&mut byte).unwrap();
+            bytes.push(byte[0]);
+        }
+        master.write_all(b"\x1b[?2048;2$y\x1b[?62;1c").unwrap();
+    }
     match master.read_to_end(&mut bytes) {
         Ok(_) => {}
         Err(error) if error.raw_os_error() == Some(libc::EIO) => {}
@@ -208,6 +220,7 @@ fn run_child(case: &str) {
                 .unwrap();
             assert!(app.program.screen().synchronized_output());
         }
+        "drain-capabilities" => assert_drained(&mut app),
         "apple-color" => {
             // Terminal.app skips the mode queries but answers Primary DA, which
             // completes the batch and applies the version-based upgrade.
@@ -241,6 +254,11 @@ fn run_child(case: &str) {
         _ => panic!("unknown case: {case}"),
     }
     app.stop().unwrap();
+}
+
+fn assert_drained(app: &mut App<'_>) {
+    app.probing.drain(&mut app.program).unwrap();
+    assert!(!app.probing.pending);
 }
 
 fn invalid_report(app: &mut App<'_>, case: &str, repo: &Repo) {
