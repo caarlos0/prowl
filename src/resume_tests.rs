@@ -1,0 +1,260 @@
+use super::*;
+use std::io::Read;
+use std::os::fd::FromRawFd;
+use std::os::unix::ffi::OsStringExt;
+use std::process::{Command, Stdio};
+use uncurses::event::{Key, Mouse};
+
+const TOKEN: &str = "test-resume-token-123456789";
+
+#[test]
+fn lifecycle() {
+    if let Ok(case) = std::env::var("PROWL_RESUME_TEST") {
+        run_child(&case);
+        return;
+    }
+
+    for (case, reports, clears) in [
+        ("q", 1, 1),
+        ("Q", 1, 1),
+        ("esc", 1, 1),
+        ("ctrl+c", 1, 1),
+        ("search", 1, 1),
+        ("search-esc", 1, 0),
+        ("filter-esc", 1, 0),
+        ("tab", 2, 0),
+        ("mouse", 2, 0),
+        ("resume", 2, 0),
+        ("capabilities", 1, 0),
+        ("apple-color", 1, 0),
+        ("signal", 1, 0),
+        ("error", 1, 0),
+        ("invalid", 1, 1),
+        ("oversize", 1, 1),
+        ("bad-token", 0, 0),
+        ("bad-token-utf8", 0, 0),
+        ("no-token", 0, 0),
+        ("once", 0, 0),
+    ] {
+        let output = child_output(case);
+        assert_eq!(
+            output.matches(":argv=").count(),
+            reports,
+            "{case}: {output:?}"
+        );
+        assert_eq!(
+            output.matches(":clear=1:mac=").count(),
+            clears,
+            "{case}: {output:?}"
+        );
+        assert!(!output.contains(TOKEN), "{case}: token exposed");
+        if matches!(
+            case,
+            "invalid" | "oversize" | "bad-token" | "bad-token-utf8"
+        ) {
+            assert!(
+                output.contains("warning: program resume unavailable"),
+                "{case}: {output:?}"
+            );
+        }
+        if matches!(case, "tab" | "mouse") {
+            assert!(output.contains("cmV2aWV3cw=="), "{case}: {output:?}");
+        }
+    }
+}
+
+fn child_output(case: &str) -> String {
+    let mut master = -1;
+    let mut slave = -1;
+    let mut size = libc::winsize {
+        ws_row: 24,
+        ws_col: 100,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: openpty initializes both descriptors; the pointers remain valid for the call.
+    let result = unsafe {
+        libc::openpty(
+            &raw mut master,
+            &raw mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &raw mut size,
+        )
+    };
+    assert_eq!(result, 0, "openpty: {}", std::io::Error::last_os_error());
+    // SAFETY: successful openpty returns owned, distinct descriptors.
+    let mut master = unsafe { std::fs::File::from_raw_fd(master) };
+    // SAFETY: this is the owned slave descriptor returned by openpty.
+    let slave = unsafe { std::fs::File::from_raw_fd(slave) };
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", "resume_tests::lifecycle", "--nocapture"])
+        .env("PROWL_RESUME_TEST", case)
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave));
+    match case {
+        "no-token" => {
+            command.env_remove("OSC7577_TOKEN");
+        }
+        "bad-token" => {
+            command.env("OSC7577_TOKEN", "short");
+        }
+        "bad-token-utf8" => {
+            command.env("OSC7577_TOKEN", std::ffi::OsString::from_vec(vec![0xff]));
+        }
+        _ => {
+            command.env("OSC7577_TOKEN", TOKEN);
+        }
+    }
+    if case == "apple-color" {
+        command
+            .env("TERM_PROGRAM", "Apple_Terminal")
+            .env("TERM_PROGRAM_VERSION", "470")
+            .env("TERM", "xterm")
+            .env_remove("COLORTERM");
+    }
+    let mut child = command.spawn().unwrap();
+    drop(command);
+    let mut bytes = Vec::new();
+    match master.read_to_end(&mut bytes) {
+        Ok(_) => {}
+        Err(error) if error.raw_os_error() == Some(libc::EIO) => {}
+        Err(error) => panic!("reading PTY for {case}: {error}"),
+    }
+    let status = child.wait().unwrap();
+    let output = String::from_utf8_lossy(&bytes).into_owned();
+    assert!(status.success(), "{case}: {status}, {output:?}");
+    output
+}
+
+fn run_child(case: &str) {
+    let cli = Cli::try_parse_from(["prowl", "--no-cache"]).unwrap();
+    let repo = Repo::parse("owner/project").unwrap();
+    let (client, _) = github::fake::client([]);
+    if case == "once" {
+        let _ = run_once_interactive(Terminal::stdio(), &cli, &client, &repo);
+        return;
+    }
+    let mut app = App::start(Terminal::stdio(), &cli, &client, &repo).unwrap();
+    match case {
+        "q" | "Q" | "esc" | "ctrl+c" => {
+            assert!(matches!(
+                app.handle_event(&Event::KeyPress(case.parse::<Key>().unwrap()))
+                    .unwrap(),
+                Flow::Quit
+            ));
+        }
+        "search" => {
+            app.ui.searching = true;
+            assert!(matches!(
+                app.handle_event(&Event::KeyPress("ctrl+c".parse::<Key>().unwrap()))
+                    .unwrap(),
+                Flow::Quit
+            ));
+        }
+        "search-esc" => {
+            app.ui.searching = true;
+            assert!(matches!(
+                app.handle_event(&Event::KeyPress("esc".parse::<Key>().unwrap()))
+                    .unwrap(),
+                Flow::Continue
+            ));
+        }
+        "filter-esc" => {
+            app.ui.search = "filter".into();
+            assert!(matches!(
+                app.handle_event(&Event::KeyPress("esc".parse::<Key>().unwrap()))
+                    .unwrap(),
+                Flow::Continue
+            ));
+        }
+        "tab" => {
+            app.handle_event(&Event::KeyPress("tab".parse::<Key>().unwrap()))
+                .unwrap();
+            assert_eq!(app.ui.view, View::Reviews);
+        }
+        "mouse" => {
+            app.enter_alt().unwrap();
+            app.redraw().unwrap();
+            let click =
+                Event::MouseClick(Mouse::new(12, 0, MouseButton::Left, KeyModifiers::empty()));
+            app.handle_event(&click).unwrap();
+            assert_eq!(app.ui.view, View::Reviews);
+            app.handle_event(&click).unwrap();
+        }
+        "resume" => {
+            app.program.pause().unwrap();
+            app.resume_after_suspend().unwrap();
+        }
+        "capabilities" => {
+            use uncurses::ansi::mode::{Mode, ModeSetting};
+            assert!(!app.program.screen().synchronized_output());
+            app.handle_event(&Event::ModeReport {
+                mode: Mode::SYNCHRONIZED_OUTPUT,
+                setting: ModeSetting::Reset,
+            })
+            .unwrap();
+            assert!(app.program.screen().synchronized_output());
+        }
+        "apple-color" => assert_eq!(app.program.screen().color_profile(), Profile::TrueColor),
+        "signal" => {
+            TERMINATION_REQUESTED.store(true, Ordering::Release);
+            app.run().unwrap();
+        }
+        "error" => {
+            app.enter_alt().unwrap();
+            // SAFETY: duplicate stdout so the test can restore it after forcing a write error.
+            let saved = unsafe { libc::dup(libc::STDOUT_FILENO) };
+            assert!(saved >= 0);
+            // SAFETY: stdout is restored before the test harness writes again.
+            assert_eq!(unsafe { libc::close(libc::STDOUT_FILENO) }, 0);
+            let result = app.handle_event(&Event::KeyPress("?".parse::<Key>().unwrap()));
+            // SAFETY: saved is an open duplicate of stdout; restore and release it.
+            assert_eq!(
+                unsafe { libc::dup2(saved, libc::STDOUT_FILENO) },
+                libc::STDOUT_FILENO
+            );
+            // SAFETY: saved is owned by this test and no longer needed.
+            assert_eq!(unsafe { libc::close(saved) }, 0);
+            assert!(result.is_err());
+        }
+        "invalid" | "oversize" => invalid_report(&mut app, case, &repo),
+        "bad-token" | "bad-token-utf8" | "no-token" => {}
+        _ => panic!("unknown case: {case}"),
+    }
+    app.stop().unwrap();
+}
+
+fn invalid_report(app: &mut App<'_>, case: &str, repo: &Repo) {
+    let arg = if case == "invalid" {
+        String::new()
+    } else {
+        "x".repeat(3000)
+    };
+    let report_repo = if case == "invalid" {
+        Repo {
+            owner: "owner".into(),
+            name: "bad\nproject".into(),
+        }
+    } else {
+        repo.clone()
+    };
+    app.resume = Some(
+        resume::Resume::from_parts(
+            "/usr/bin/prowl".into(),
+            "/work".into(),
+            [arg.into()],
+            &report_repo,
+        )
+        .unwrap(),
+    );
+    app.report_resume();
+    assert!(app.resume_warning);
+    assert!(matches!(
+        app.handle_event(&Event::KeyPress("?".parse::<Key>().unwrap()))
+            .unwrap(),
+        Flow::Continue
+    ));
+}

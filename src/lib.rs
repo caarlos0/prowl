@@ -39,6 +39,9 @@ pub mod open;
 pub mod prs;
 pub mod queue;
 pub mod render;
+mod resume;
+#[cfg(all(test, unix))]
+mod resume_tests;
 pub mod reviews;
 pub mod status;
 pub mod timefmt;
@@ -60,7 +63,7 @@ use uncurses::event::{Event, MouseButton};
 #[cfg(test)]
 use uncurses::event::{KeyCode, KeyModifiers};
 use uncurses::layout::Position;
-use uncurses::program::{MouseTracking, Program};
+use uncurses::program::{Capabilities, MouseTracking, Probe, Program};
 use uncurses::screen::Screen;
 use uncurses::style::Style;
 use uncurses::terminal::{Stdin, Stdout, Terminal};
@@ -2060,24 +2063,41 @@ fn render_once(
 
 /// Start an interactive program and restore it if any setup step fails after
 /// entering raw mode.
-fn start_program(terminal: Terminal<Stdin, Stdout>) -> Result<Program<Stdin, Stdout>> {
+fn start_program(
+    terminal: Terminal<Stdin, Stdout>,
+) -> Result<(Program<Stdin, Stdout>, Capabilities)> {
     let mut program = Program::new(terminal)?;
-    let setup = (|| -> std::io::Result<()> {
+    let setup = (|| -> std::io::Result<Capabilities> {
         program.init()?;
         // `init` no longer probes the terminal, so ask: the reply is what lets
         // the renderer bracket each frame in synchronized output.
-        program.query_capabilities(&[])?;
-        program.hide_cursor()
+        let capabilities = Probe::default().query_capabilities(&mut program, &[])?;
+        program.apply_capabilities(&Probe::default(), &capabilities)?;
+        program.hide_cursor()?;
+        Ok(capabilities)
     })();
-    if let Err(error) = setup {
-        let _ = program.finish();
-        return Err(error.into());
+    match setup {
+        Ok(capabilities) => Ok((program, capabilities)),
+        Err(error) => {
+            let _ = program.finish();
+            Err(error.into())
+        }
     }
-    Ok(program)
+}
+
+fn record_capability(
+    program: &mut Program<Stdin, Stdout>,
+    caps: &mut Capabilities,
+    event: &Event,
+) -> Result<()> {
+    caps.record(event);
+    program.apply_capabilities(&Probe::default(), caps)?;
+    Ok(())
 }
 
 fn run_once_session(
     program: &mut Program<Stdin, Stdout>,
+    capabilities: &mut Capabilities,
     cli: &Cli,
     client: &Client,
     repo: &Repo,
@@ -2125,6 +2145,7 @@ fn run_once_session(
             // Reading observes the event, so capability replies (synchronized
             // output) are tracked as they pass through.
             while let Some(ev) = program.try_read_event()? {
+                record_capability(program, capabilities, &ev)?;
                 if let Action::Quit = classify(&ev) {
                     aborted = true;
                 }
@@ -2174,8 +2195,8 @@ fn run_once_interactive(
     client: &Client,
     repo: &Repo,
 ) -> Result<()> {
-    let mut program = start_program(terminal)?;
-    let result = run_once_session(&mut program, cli, client, repo);
+    let (mut program, mut capabilities) = start_program(terminal)?;
+    let result = run_once_session(&mut program, &mut capabilities, cli, client, repo);
     // Always finish, but preserve a session error if teardown also failed.
     let finish = program.finish();
     let sections = result?;
@@ -2302,7 +2323,7 @@ fn paint_commits(
             caret = Some(y);
         }
         let x = (2 + label_w - s.str_width(label) as usize) as u16;
-        let p = s.set_str((x, y), &cell.text, &cell.style);
+        let p = cell.paint(s, Position::new(x, y), &cell.text);
         let p = s.set_str((p.x, y), &format!(": {value}"), None);
         if let Some(age) = age {
             let x = p.x + (value_w - s.str_width(value) as usize + 3) as u16;
@@ -2639,7 +2660,7 @@ impl Ui {
         }
         screen
             .cell(Position::new(mouse.x, mouse.y))
-            .and_then(|cell| cell.style.link.as_ref())
+            .and_then(|cell| cell.link())
             .map(|link| link.url.clone())
     }
 
@@ -2802,6 +2823,7 @@ pub fn run() -> Result<()> {
 /// always calls `stop`, so the terminal is restored on every path.
 struct App<'a> {
     program: Program<Stdin, Stdout>,
+    capabilities: Capabilities,
     cli: &'a Cli,
     client: &'a Client,
     repo: &'a Repo,
@@ -2837,6 +2859,8 @@ struct App<'a> {
     /// `hide_cursor` always emit, so track the state and only toggle on a
     /// change — the cursor is shown solely while the search prompt captures.
     cursor_shown: bool,
+    resume: Option<resume::Resume>,
+    resume_warning: bool,
 }
 
 impl<'a> App<'a> {
@@ -2851,11 +2875,12 @@ impl<'a> App<'a> {
         client: &'a Client,
         repo: &'a Repo,
     ) -> Result<Self> {
-        let program = start_program(terminal)?;
+        let (program, capabilities) = start_program(terminal)?;
 
         let mut app = App {
             eta: timefmt::eta(cli.interval.dur),
             program,
+            capabilities,
             cli,
             client,
             repo,
@@ -2882,6 +2907,8 @@ impl<'a> App<'a> {
             armed: Armed::default(),
             in_alt: false,
             cursor_shown: false,
+            resume: None,
+            resume_warning: false,
         };
 
         // If the very first paint fails, restore the terminal before bailing
@@ -2890,7 +2917,34 @@ impl<'a> App<'a> {
             let _ = app.stop();
             return Err(e);
         }
+        if app.program.supports_program_resume() {
+            if let Ok(resume) = resume::Resume::capture(repo) {
+                app.resume = Some(resume);
+                app.report_resume();
+            } else {
+                app.resume_warning = true;
+                app.clear_resume();
+            }
+        } else if std::env::var_os(uncurses::ansi::program_resume::TOKEN_ENV)
+            .is_some_and(|token| !token.is_empty() && token.to_str().is_none())
+        {
+            app.resume_warning = true;
+        }
         Ok(app)
+    }
+
+    fn report_resume(&mut self) {
+        if let Some(resume) = &self.resume
+            && resume.report(&mut self.program, self.ui.view).is_err()
+        {
+            self.resume_warning = true;
+        }
+    }
+
+    fn clear_resume(&mut self) {
+        if self.program.clear_program_resume().is_err() {
+            self.resume_warning = true;
+        }
     }
 
     /// The initial cache/loading paint, seeding change-detection from the cache
@@ -2999,8 +3053,14 @@ impl<'a> App<'a> {
     /// idiomatic teardown: it exits the alternate screen, shows the cursor, and
     /// leaves raw mode.
     fn stop(self) -> Result<()> {
-        self.program.finish()?;
-        Ok(())
+        let result = self.program.finish();
+        if self.resume_warning {
+            let _ = writeln!(
+                std::io::stderr(),
+                "prowl: warning: program resume unavailable"
+            );
+        }
+        Ok(result?)
     }
 
     /// Fetch on a detached background thread while the main thread keeps polling
@@ -3135,42 +3195,24 @@ impl<'a> App<'a> {
     /// implies. While the search prompt is open every keystroke is text, so it is
     /// routed to [`Self::handle_search_event`] instead.
     fn handle_event(&mut self, ev: &Event) -> Result<Flow> {
+        record_capability(&mut self.program, &mut self.capabilities, ev)?;
         if matches!(ev, Event::KittyKeyboardEnhancements(_)) {
             self.program
                 .set_kitty_keyboard(Some(KittyKeyboardFlags::DISAMBIGUATE_ESCAPE_CODES))?;
             return Ok(Flow::Continue);
         }
-        if self.in_alt {
-            match ev {
-                Event::MouseClick(_) | Event::MouseWheel(_) => {
-                    let good = self.last_good.as_ref().unwrap_or(&Sections::EMPTY);
-                    let screen = self.program.screen();
-                    let ascii = ascii_mode(self.cli.ascii, screen.color_profile());
-                    let status = self.status();
-                    let url = self.ui.mouse_event(
-                        screen,
-                        good,
-                        &status,
-                        Some((self.eta.as_str(), self.refreshing)),
-                        ascii,
-                        ev,
-                    );
-                    if let Some(url) = url
-                        && let Err(error) = open::url(&url)
-                    {
-                        self.last_status = format!("error: open failed: opening {url}: {error}");
-                    }
-                    self.repaint_last()?;
-                    return Ok(Flow::Continue);
-                }
-                _ => {}
-            }
+        if self.in_alt && matches!(ev, Event::MouseClick(_) | Event::MouseWheel(_)) {
+            self.handle_mouse(ev)?;
+            return Ok(Flow::Continue);
         }
         if self.ui.searching {
             return self.handle_search_event(ev);
         }
         match classify(ev) {
-            Action::Quit => return Ok(Flow::Quit),
+            Action::Quit => {
+                self.clear_resume();
+                return Ok(Flow::Quit);
+            }
             Action::Refresh => return Ok(Flow::Refresh),
             Action::Suspend => self.suspend()?,
             Action::ToggleHelp => {
@@ -3184,6 +3226,7 @@ impl<'a> App<'a> {
                 self.ui.view = self.ui.view.toggle();
                 self.ui.selected = None;
                 self.ui.scroll = None;
+                self.report_resume();
                 self.repaint_last()?;
             }
             Action::Search => {
@@ -3195,6 +3238,7 @@ impl<'a> App<'a> {
             Action::Cancel => {
                 // Esc clears an applied filter; with none to clear, it quits.
                 if self.ui.search.is_empty() {
+                    self.clear_resume();
                     return Ok(Flow::Quit);
                 }
                 self.ui.search.clear();
@@ -3238,6 +3282,31 @@ impl<'a> App<'a> {
         Ok(Flow::Continue)
     }
 
+    fn handle_mouse(&mut self, ev: &Event) -> Result<()> {
+        let old_view = self.ui.view;
+        let good = self.last_good.as_ref().unwrap_or(&Sections::EMPTY);
+        let screen = self.program.screen();
+        let ascii = ascii_mode(self.cli.ascii, screen.color_profile());
+        let status = self.status();
+        let url = self.ui.mouse_event(
+            screen,
+            good,
+            &status,
+            Some((self.eta.as_str(), self.refreshing)),
+            ascii,
+            ev,
+        );
+        if self.ui.view != old_view {
+            self.report_resume();
+        }
+        if let Some(url) = url
+            && let Err(error) = open::url(&url)
+        {
+            self.last_status = format!("error: open failed: opening {url}: {error}");
+        }
+        self.repaint_last()
+    }
+
     /// Apply a keystroke while the search prompt is open. Typing filters live
     /// (resetting the cursor), Enter applies the filter and closes the prompt,
     /// Esc clears the filter and closes it.
@@ -3261,7 +3330,10 @@ impl<'a> App<'a> {
                 self.ui.searching = false;
                 self.ui.scroll = None;
             }
-            SearchAction::Quit => return Ok(Flow::Quit),
+            SearchAction::Quit => {
+                self.clear_resume();
+                return Ok(Flow::Quit);
+            }
             SearchAction::Suspend => return self.suspend().map(|()| Flow::Continue),
             SearchAction::Scroll(down) => return self.scroll_page(down).map(|()| Flow::Continue),
             // The prompt only opens while watching, so we own the alt screen
@@ -3282,9 +3354,16 @@ impl<'a> App<'a> {
         #[cfg(unix)]
         {
             self.program.suspend()?;
-            self.program.resume()?;
+            self.resume_after_suspend()?;
         }
         self.repaint_last()
+    }
+
+    #[cfg(unix)]
+    fn resume_after_suspend(&mut self) -> Result<()> {
+        self.program.resume()?;
+        self.report_resume();
+        Ok(())
     }
 
     /// How many rows the selection cursor can visit in the active view, with the
@@ -3310,9 +3389,7 @@ impl<'a> App<'a> {
 
     /// The half-page movement step: half the terminal window's rows.
     fn half_page(&self) -> usize {
-        self.program
-            .window_cells()
-            .map_or(10, |s| usize::from(s.height / 2).max(1))
+        usize::from(self.program.screen().height() / 2).max(1)
     }
 
     fn scroll_page(&mut self, down: bool) -> Result<()> {
@@ -3443,6 +3520,10 @@ impl<'a> App<'a> {
             .map(FetchIssue::line)
             .chain(self.schedule.age_note(self.ui.view, now))
             .chain(shipment_age)
+            .chain(
+                self.resume_warning
+                    .then(|| "warning: program resume unavailable".to_string()),
+            )
             .chain((!self.last_status.is_empty()).then(|| self.last_status.clone()))
             .collect::<Vec<_>>()
             .join("\n")
@@ -4218,9 +4299,7 @@ mod tests {
                 screen
                     .cell(*position)
                     .unwrap()
-                    .style
-                    .link
-                    .as_ref()
+                    .link()
                     .is_some_and(|link| link.url == url)
             })
             .unwrap_or_else(|| panic!("missing link: {url}"))
@@ -4901,7 +4980,7 @@ mod tests {
             .position(|line| line.contains("queue-40"))
             .unwrap() as u16;
         assert_eq!(
-            screen.cell(Position::new(0, selected)).unwrap().style.bg,
+            screen.cell(Position::new(0, selected)).unwrap().style().bg,
             Some(status::SURFACE)
         );
     }
@@ -5122,7 +5201,11 @@ mod tests {
                 );
                 if height >= 2 {
                     assert!(
-                        (0..height - 1).any(|y| canvas.cell(Position::new(0, y)).unwrap().style.bg
+                        (0..height - 1).any(|y| canvas
+                            .cell(Position::new(0, y))
+                            .unwrap()
+                            .style()
+                            .bg
                             == Some(status::SURFACE)),
                         "{width}x{height}: {text}"
                     );
@@ -5206,7 +5289,7 @@ mod tests {
                     expected_targets
                 );
                 assert!(
-                    (0..height - 1).any(|y| canvas.cell(Position::new(0, y)).unwrap().style.bg
+                    (0..height - 1).any(|y| canvas.cell(Position::new(0, y)).unwrap().style().bg
                         == Some(status::SURFACE))
                 );
             }
@@ -5317,7 +5400,7 @@ mod tests {
                 assert!(lines[usize::from(height - 1)].contains("^R refreshing"));
                 assert_eq!(caret, Some(Position::new(6, height - 5)));
                 assert!(
-                    (0..height - 5).any(|y| canvas.cell(Position::new(0, y)).unwrap().style.bg
+                    (0..height - 5).any(|y| canvas.cell(Position::new(0, y)).unwrap().style().bg
                         == Some(status::SURFACE))
                 );
             }
@@ -5398,7 +5481,7 @@ mod tests {
                     (0..w).all(|x| {
                         canvas
                             .cell(uncurses::layout::Position::new(x, y))
-                            .is_some_and(|c| c.style.bg == Some(crate::status::SURFACE))
+                            .is_some_and(|c| c.style().bg == Some(crate::status::SURFACE))
                     })
                 })
                 .map(|y| text.get(y as usize).cloned().unwrap_or_default())

@@ -49,6 +49,14 @@ suspend/resume and disables it at teardown. Inline and one-shot output never
 enable mouse input.
 The dashboard still accepts input after the first fetch fails without cached data.
 
+Watch mode reports OSC 7577 resume commands through `uncurses::Program` when
+the terminal supplies a token. The report includes startup CLI arguments, the
+resolved repo, active view, and startup working directory. Config and environment
+reload on restart; transient UI state does not. View changes and Unix resume
+update the report; explicit quit clears it, while signals and errors retain it.
+Git and browser child processes do not inherit the OSC 7577 token. One-shot and
+non-TTY output do not report resume commands.
+
 ## Golden rules
 
 - **Transport is the native GitHub API over HTTP** (`ureq` + rustls), not the
@@ -62,13 +70,13 @@ The dashboard still accepts input after the first fetch fails without cached dat
   device prompt is written to stderr, so its link is styled from stderr's own
   TTY/profile detection and stays plain when stderr is redirected.
 - **The terminal toolkit is `uncurses`** (the author's own low-level library):
-  its `style::Style` carries SGR + the OSC-8 link, `Program` owns raw mode / the
+  its `style::Style` carries SGR and cells carry OSC-8 links, `Program` owns raw mode / the
   alternate screen / input / teardown while `Screen` is the renderer it draws
   through (`program.screen_mut()`), and `text` provides width math.
   Don't reach for a higher-level TUI framework (ratatui, etc.): the watch is a
   full-repaint dashboard, and one-shot output must degrade to plain piped text.
-- **Styling:** built on `uncurses::style::Style` (SGR incl. 24-bit truecolor;
-  OSC-8 links ride in the style). There is **one painter**: the dashboard is
+- **Styling:** built on `uncurses::style::Style` (SGR incl. 24-bit truecolor)
+  and cell links. There is **one painter**: the dashboard is
   drawn straight onto an `uncurses` surface with `set_str`. Plain-vs-styled is
   not a code branch — the surface's color `Profile` downsamples at encode/render
   time, and `Profile::Disabled` (non-TTY/piped) drops SGR and hyperlinks, so
@@ -190,8 +198,8 @@ watch event loop); everything else is testable modules:
   `paint_footer`/`paint_tabs`/`paint_search_prompt`/`paint_help` write onto any
   `&mut impl TextSurface` using the surface's own `str_width` (no in-house width
   math) and `set_str` (column gaps are implicit — unpainted cells stay blank, so
-  no padding is emitted). `Cell` (text + `Style`, the OSC-8 link folded into the
-  style) / `Table`, `truncate` (uncurses' width-aware truncator), and the
+  no padding is emitted). `Cell` (text, `Style`, and optional OSC-8 link) /
+  `Table`, `truncate` (uncurses' width-aware truncator), and the
   responsive table layout. Tables fill the live surface width; `TITLE` is the
   largest flexible column and optional `BRANCH` is second. As width falls,
   columns right of `TITLE` disappear from right to left, with `BRANCH` removed
@@ -348,6 +356,8 @@ watch event loop); everything else is testable modules:
   opener (`open` / `xdg-open` / `rundll32 url.dll,FileProtocolHandler`), spawned detached; rejects
   non-`http(s)` URLs; no new dep. Command construction is tested without opening
   a browser, including on Windows.
+- `resume.rs` — normalizes the startup arguments into an OSC 7577 command with
+  the resolved repo and active view, then reports it through `Program`.
 - `clipboard.rs` — `clipboard::copy` sets the clipboard with the OSC 52 escape
   (`ESC ] 52 ; c ; <base64> BEL`) written straight to stdout, plus the ~15-line
   base64 encoder it needs. No dep, no subprocess, and it reaches the clipboard of
@@ -418,8 +428,8 @@ re-establishes the area whatever the size, so even a same-cell-size resize
 fully clears stale column positions; inline (the loading frame, before `in_alt`)
 the reported height is the *window's*, so the managed area keeps its own height
 and follows only the width. `Program::init` does not
-probe the terminal, so `start` calls **`query_capabilities`**: reading an event
-records the reply as it passes through, and the DECRPM 2026 answer is what
+probe the terminal, so `start` calls **`Probe::query_capabilities`**: event
+handling records and applies replies, and the DECRPM 2026 answer is what
 enables **synchronized output**, so a frame that clears first (a resize) is
 presented atomically rather than seen half-drawn. The same query also adopts
 grapheme clustering and in-band resize where the terminal supports them.
@@ -631,7 +641,7 @@ still performs all teardown through `finish`.
   so the change marker still shows through, and the custom shipments painter is
   covered for free. `j`/`k` (or the arrows) move one row, `g`/`G` jump to
   first/last,
-  `Ctrl-D`/`Ctrl-U` half a page (sized from the screen's `window_cells`); Enter
+  `Ctrl-D`/`Ctrl-U` half a page (sized from the screen height); Enter
   opens the selected row — the PR, or a shipments release / the upcoming compare
   log — via `open::url`. Resize preserves the selected URL at every size. Every row
   across all sections of the active view is one

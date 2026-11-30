@@ -17,8 +17,11 @@ ctrlc = { version = "3.5.2", features = ["termination"] }
 keyring = { version = "^3", default-features = false, features = ["apple-native", "windows-native"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
-uncurses = "0.0.8"
+uncurses = { git = "https://github.com/aymanbagabas/uncurses", rev = "f5fe1732c39dca98e77f3fd6089f18d9ac9d4e1e" }
 ureq = { version = "3.3.0", default-features = false, features = ["json", "rustls"] }
+
+[dev-dependencies]
+libc = "0.2"
 
 # On Linux the default keyring backend is the in-process `mock`, which doesn't
 # persist across runs. Use the kernel keyutils backend (`linux-native`): it

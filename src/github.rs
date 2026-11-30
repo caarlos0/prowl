@@ -76,16 +76,24 @@ impl Repo {
 
 /// Auto-detect the repository from the local git `origin` remote.
 pub fn detect_repo() -> Result<Repo> {
-    let out = Command::new("git")
-        .args(["remote", "get-url", "origin"])
+    let out = git_remote_command()
         .output()
         .context("could not run `git` to detect the repository; pass --repo owner/name")?;
     if !out.status.success() {
         bail!("no git `origin` remote found; pass --repo owner/name");
     }
+
     let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
     parse_remote(&url)
         .ok_or_else(|| anyhow!("could not parse owner/name from `{url}`; pass --repo owner/name"))
+}
+
+fn git_remote_command() -> Command {
+    let mut command = Command::new("git");
+    command
+        .args(["remote", "get-url", "origin"])
+        .env_remove(uncurses::ansi::program_resume::TOKEN_ENV);
+    command
 }
 
 /// Extract `owner/name` from a github.com remote URL (https or ssh forms).
@@ -737,6 +745,13 @@ pub(crate) mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_does_not_inherit_resume_token() {
+        assert!(git_remote_command().get_envs().any(|(key, value)| {
+            key == uncurses::ansi::program_resume::TOKEN_ENV && value.is_none()
+        }));
+    }
 
     const NOW: i64 = 1_700_000_000;
     const RESET: &str = "1700000120";

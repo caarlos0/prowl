@@ -71,8 +71,8 @@ fn verification_link(uri: &str, profile: Profile) -> String {
     if profile == Profile::Disabled {
         return uri.to_string();
     }
-    let style = Style::new().underline().link(uri, "");
-    format!("{style}{uri}{style:#}")
+    let style = Style::new().underline();
+    format!("\x1b]8;;{uri}\x1b\\{style}{uri}{style:#}\x1b]8;;\x1b\\")
 }
 
 fn device_flow() -> Result<String> {

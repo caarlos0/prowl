@@ -5,7 +5,7 @@
 //!
 //! Width math uses the surface's own [`str_width`](uncurses::text::TextSurface::str_width)
 //! and column gaps are implicit (unpainted cells stay blank, so no padding is
-//! emitted). Each cell's OSC-8 link rides in its style, and the surface's color
+//! emitted). Each cell carries its OSC-8 link separately, and the surface's color
 //! [`Profile`](uncurses::color::Profile) downsamples styling at encode/render
 //! time — so piped output (a `Disabled` profile) degrades to plain text with no
 //! special-casing here.
@@ -13,11 +13,12 @@
 use crate::cli::View;
 use crate::status::{self, Lamp};
 use std::borrow::Cow;
+use std::sync::Arc;
 use uncurses::ansi::truncate::truncate as truncate_tail;
 use uncurses::buffer::{Bounded, Surface, SurfaceMut, TextBuffer, View as BufView};
 use uncurses::color::{Color, Profile};
 use uncurses::layout::{Position, Rect};
-use uncurses::style::Style;
+use uncurses::style::{Link, Style};
 use uncurses::text::{Encode, TextSurface};
 
 /// Width used for piped output and screenshot rendering, where there is no live
@@ -39,12 +40,12 @@ pub fn lamp_cell(n: u64, lamp: Lamp) -> Cell {
     }
 }
 
-/// One table cell: visible text plus its style. The style carries any OSC-8
-/// link (uncurses styles hold the hyperlink), so there is no separate field.
+/// One table cell: visible text, visual style, and optional OSC-8 link.
 #[derive(Clone, Debug)]
 pub struct Cell {
     pub text: String,
     pub style: Style,
+    pub link: Option<Arc<Link>>,
 }
 
 /// A per-URL OSC-8 `id=` parameter: the first 7 hex chars of the URL's hash, so
@@ -67,6 +68,7 @@ impl Cell {
         Self {
             text: text.into(),
             style: style.into(),
+            link: None,
         }
     }
 
@@ -86,8 +88,26 @@ impl Cell {
         let params = link_params(&url);
         Self {
             text: text.into(),
-            style: style.into().underline().link(url, params),
+            style: style.into().underline(),
+            link: Some(Arc::new(Link { url, params })),
         }
+    }
+
+    pub(crate) fn paint(
+        &self,
+        surface: &mut impl TextSurface,
+        pos: Position,
+        text: &str,
+    ) -> Position {
+        let end = surface.set_str(pos, text, self.style);
+        if let Some(link) = &self.link {
+            for x in pos.x..end.x {
+                if let Some(cell) = surface.cell_mut(Position::new(x, pos.y)) {
+                    cell.set_link(Some(Arc::clone(link)));
+                }
+            }
+        }
+        end
     }
 
     /// A styled, clickable `#<number>` PR link.
@@ -394,7 +414,7 @@ pub fn paint_table_aligned(
     for (i, &column) in layout.columns.iter().enumerate() {
         let h = table.header[column];
         if !h.is_empty() {
-            s.set_str((xs[i], top), h, &bold);
+            s.set_str((xs[i], top), h, bold);
         }
     }
 
@@ -409,7 +429,7 @@ pub fn paint_table_aligned(
             } else {
                 Cow::Borrowed(cell.text.as_str())
             };
-            s.set_str((xs[i], y), text.as_ref(), &cell.style);
+            cell.paint(s, Position::new(xs[i], y), text.as_ref());
         }
     }
     top + 1 + table.rows.len() as u16
@@ -473,12 +493,12 @@ pub fn paint_header(
             status::fg(accent).bold(),
         );
         match count {
-            Some(c) => s.set_str((end.x + 2, y), c, &dim),
+            Some(c) => s.set_str((end.x + 2, y), c, dim),
             None => end,
         }
     };
     if let Some(n) = note {
-        s.set_str((end.x + 2, y), n, &dim);
+        s.set_str((end.x + 2, y), n, dim);
     }
     y + 1
 }
@@ -509,7 +529,9 @@ pub fn highlight_row(s: &mut impl TextSurface, y: u16) {
     let b = s.bounds();
     for x in b.x..b.x + b.width {
         if let Some(cell) = s.cell_mut(Position::new(x, y)) {
-            cell.style.bg = Some(status::SURFACE);
+            let mut style = cell.style();
+            style.bg = Some(status::SURFACE);
+            cell.set_style(style);
         }
     }
 }
@@ -606,7 +628,7 @@ pub fn paint_footer(
     let mut x = 0u16;
     for (i, (key_glyph, label)) in hints.iter().enumerate() {
         if i > 0 {
-            x = s.set_str((x, y), " - ", &dim).x;
+            x = s.set_str((x, y), " - ", dim).x;
         }
         // `Ctrl-R` is inert while a fetch is in flight, so its glyph fades to dim.
         let key_style = if *key_glyph == "^R" && refreshing {
@@ -618,7 +640,7 @@ pub fn paint_footer(
         x = if label.is_empty() {
             p.x
         } else {
-            s.set_str((p.x + 1, y), label, &dim).x
+            s.set_str((p.x + 1, y), label, dim).x
         };
     }
     y + 1
@@ -636,9 +658,9 @@ pub fn paint_tabs(s: &mut impl TextSurface, view: View, ascii: bool, y: u16) -> 
         x = if ascii {
             s.set_str((x, y), &text, None).x
         } else if active {
-            s.set_str((x, y), &text, &bar).x
+            s.set_str((x, y), &text, bar).x
         } else {
-            s.set_str((x, y), &text, &dim).x
+            s.set_str((x, y), &text, dim).x
         };
         x += 2;
     }
@@ -791,18 +813,18 @@ pub fn paint_help(s: &mut impl TextSurface, view: View, ascii: bool, top: u16) -
     let keys = format!(
         "j/k move{sep}g/G first/last{sep}^D/^U half page{sep}enter open{sep}y copy link{sep}Y copy section{sep}/ filter"
     );
-    s.set_str((2, y), &keys, &dim);
+    s.set_str((2, y), &keys, dim);
     y += 1;
 
     let mouse =
         format!("wheel scroll{sep}click select{sep}click link open{sep}click tab switch view");
-    s.set_str((2, y), &mouse, &dim);
+    s.set_str((2, y), &mouse, dim);
     y += 1;
 
     let keys = format!(
         "PgUp/PgDn scroll{sep}r mark read{sep}R mark all read{sep}^R refresh{sep}shift+enter open section"
     );
-    s.set_str((2, y), &keys, &dim);
+    s.set_str((2, y), &keys, dim);
     y += 1;
 
     match view {
