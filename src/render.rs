@@ -1186,6 +1186,7 @@ mod tests {
         assert_eq!(truncate("short", 10, false), "short");
         assert_eq!(truncate("hello world", 8, false), "hello w\u{22ef}");
         assert_eq!(truncate("hello world", 8, true), "hello...");
+        assert_eq!(truncate("a世b", 3, false), "a\u{22ef}");
     }
 
     #[test]

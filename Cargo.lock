@@ -1062,7 +1062,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 [[package]]
 name = "uncurses"
 version = "0.0.9"
-source = "git+https://github.com/aymanbagabas/uncurses?rev=72e4b16c36d5bd8e24bc9b017ba50f3cdfb083ab#72e4b16c36d5bd8e24bc9b017ba50f3cdfb083ab"
+source = "git+https://github.com/aymanbagabas/uncurses?rev=027cdfbe2e39fce88ddbcc14e271573ea8adab6f#027cdfbe2e39fce88ddbcc14e271573ea8adab6f"
 dependencies = [
  "base64",
  "bitflags",

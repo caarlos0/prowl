@@ -3537,6 +3537,24 @@ mod tests {
     }
 
     #[test]
+    fn reported_key_repeats_follow_normal_bindings() {
+        use uncurses::event::Key;
+
+        let repeat = |code| {
+            let mut key = Key::new(code, KeyModifiers::empty()).normalized();
+            key.repeat = true;
+            Event::KeyPress(key)
+        };
+        let down = repeat(KeyCode::Char('j'));
+        assert!(matches!(classify(&down), Action::Move(nav::Move::Down)));
+        assert_eq!(classify_search(&down), SearchAction::Text("j"));
+        assert_eq!(
+            classify_search(&repeat(KeyCode::Backspace)),
+            SearchAction::Backspace
+        );
+    }
+
+    #[test]
     fn search_uses_produced_text_instead_of_key_codes() {
         use uncurses::event::Key;
 

@@ -453,6 +453,8 @@ loop uses `poll_event` with
 the interval as the timeout. Keys are classified into an `Action` (or, while the
 search prompt is open, a `SearchAction`) with `Key::matches`, which is
 **case-sensitive** — case-insensitive bindings must list both cases (`["q", "Q"]`).
+Reported key repeats arrive as `KeyPress` events and follow the same bindings
+and search-editing rules as other key presses.
 `Ctrl-R` refreshes now; `r` marks the selected PR as read and `R` marks all as read.
 `Tab` switches view, `?` toggles help, `/` opens search, `Enter`
 opens the selected row, `Shift+Enter` opens its section, `y`/`Y` copy links,
