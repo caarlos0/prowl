@@ -647,16 +647,6 @@ fn retain<T>(fresh: &mut Option<T>, previous: &mut Option<T>, issue: &mut FetchI
     }
 }
 
-fn section<T>(scope: FetchScope, result: Result<T>, issues: &mut Vec<FetchIssue>) -> Option<T> {
-    match result {
-        Ok(data) => Some(data),
-        Err(error) => {
-            issues.push(FetchIssue::new(scope, &error));
-            None
-        }
-    }
-}
-
 fn graphql_section<T, U>(
     scope: FetchScope,
     result: Result<model::GraphqlData<T>>,
@@ -791,16 +781,13 @@ fn fetch_scheduled_with_context_memo(
     required_context_memo: Option<&mut model::RequiredContextMemo>,
 ) -> FetchOutcome {
     let mut issues = Vec::new();
-    let mut shipment_scan = due.mine && due.shipments && cli.show_shipments();
-    let branch_error = if due.mine && due.shipments && cli.show_shipments() {
-        resolve_default_branch(client, repo, default_branch)
+    let shipments = due.mine && due.shipments && cli.show_shipments();
+    let mut shipment_scan = shipments;
+    let (branch_error, default_branch) = if shipments {
+        let error = resolve_default_branch(client, repo, default_branch);
+        (error, default_branch.as_deref())
     } else {
-        None
-    };
-    let default_branch = if due.mine && due.shipments && cli.show_shipments() {
-        default_branch.as_deref()
-    } else {
-        None
+        (None, None)
     };
 
     let (commit_stats, mut release_map) =
@@ -873,19 +860,13 @@ fn fetch_scheduled_with_context_memo(
         }
         None
     };
-    let commits = if due.mine && due.shipments && cli.show_shipments() {
-        commit_stats
-    } else {
-        None
-    };
-
     FetchOutcome {
         sections: Sections {
             merged,
             queue: mine_sections.queue,
             queue_next_eta: mine_sections.queue_next_eta,
             prs: mine_sections.prs,
-            commits,
+            commits: commit_stats,
             reviews: fetched_reviews.reviews,
             reviews_total: fetched_reviews.reviews_total,
             reviewed_merged: fetched_reviews.reviewed_merged,
@@ -923,25 +904,17 @@ fn fetch_mine_sections(
         );
     }
 
-    let queue = if sections.queue {
-        graphql_section(
-            FetchScope::Queue,
+    let fetched = model::MineSectionResults {
+        queue: sections.queue.then(|| {
             model::fetch_queue_with_context_memo(
                 client,
                 repo,
                 cli.required,
                 &mut context_cache,
                 required_context_memo.as_deref_mut(),
-            ),
-            |(nodes, eta)| (queue::build_rows(nodes, me), eta),
-            issues,
-        )
-    } else {
-        None
-    };
-    let prs = if sections.mine {
-        graphql_section(
-            FetchScope::Mine,
+            )
+        }),
+        mine: sections.mine.then(|| {
             model::fetch_my_prs_with_context_memo(
                 client,
                 repo,
@@ -951,38 +924,14 @@ fn fetch_mine_sections(
                 cli.required,
                 &mut context_cache,
                 required_context_memo,
-            ),
-            |nodes| {
-                let rows = prs::build_rows(nodes, cli.sort_open);
-                if cli.no_draft {
-                    prs::without_drafts(rows)
-                } else {
-                    rows
-                }
-            },
-            issues,
-        )
-    } else {
-        None
+            )
+        }),
+        merged: sections.merged.then(|| {
+            let since = timefmt::since_date(&cli.merged_window);
+            model::fetch_merged_with_errors(client, repo, me, &since, cli.merged_limit)
+        }),
     };
-    let merged_nodes = if sections.merged {
-        let since = timefmt::since_date(&cli.merged_window);
-        graphql_section(
-            FetchScope::Merged,
-            model::fetch_merged_with_errors(client, repo, me, &since, cli.merged_limit),
-            |nodes| nodes,
-            issues,
-        )
-    } else {
-        None
-    };
-    let (queue, eta) = queue.map_or((None, None), |(rows, eta)| (Some(rows), eta));
-    FetchedMineSections {
-        prs,
-        queue,
-        queue_next_eta: eta,
-        merged_nodes,
-    }
+    map_mine_section_results(cli, me, fetched, issues)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1245,22 +1194,9 @@ fn failed_review_sections(
     error: &anyhow::Error,
     issues: &mut Vec<FetchIssue>,
 ) -> FetchedReviewSections {
-    let message = format!("{error:#}");
-    let reviews = section(
-        FetchScope::Reviews,
-        Err(anyhow::anyhow!("{message}")),
-        issues,
-    );
-    let reviewed_merged = section(
-        FetchScope::ReviewedMerged,
-        Err(anyhow::anyhow!("{message}")),
-        issues,
-    );
-    FetchedReviewSections {
-        reviews,
-        reviews_total: None,
-        reviewed_merged,
-    }
+    issues.push(FetchIssue::new(FetchScope::Reviews, error));
+    issues.push(FetchIssue::new(FetchScope::ReviewedMerged, error));
+    FetchedReviewSections::default()
 }
 
 fn fetch_mine_reviews_sections(
