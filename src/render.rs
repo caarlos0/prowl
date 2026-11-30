@@ -5,7 +5,7 @@
 //!
 //! Width math uses the surface's own [`str_width`](uncurses::text::TextSurface::str_width)
 //! and column gaps are implicit (unpainted cells stay blank, so no padding is
-//! emitted). Each cell carries its OSC-8 link separately, and the surface's color
+//! emitted). Each cell paints with a `Pen` (style plus OSC-8 link), and the surface's color
 //! [`Profile`](uncurses::color::Profile) downsamples styling at encode/render
 //! time — so piped output (a `Disabled` profile) degrades to plain text with no
 //! special-casing here.
@@ -13,13 +13,12 @@
 use crate::cli::View;
 use crate::status::{self, Lamp};
 use std::borrow::Cow;
-use std::sync::Arc;
 use uncurses::ansi::truncate::truncate as truncate_tail;
 use uncurses::buffer::{Bounded, Surface, SurfaceMut, TextBuffer, View as BufView};
 use uncurses::color::{Color, Profile};
 use uncurses::layout::{Position, Rect};
 use uncurses::style::{Link, Style};
-use uncurses::text::{Encode, TextSurface};
+use uncurses::text::{Encode, Pen, TextSurface};
 
 /// Width used for piped output and screenshot rendering, where there is no live
 /// terminal surface to size against.
@@ -40,12 +39,12 @@ pub fn lamp_cell(n: u64, lamp: Lamp) -> Cell {
     }
 }
 
-/// One table cell: visible text, visual style, and optional OSC-8 link.
+/// One table cell: visible text and the pen (style plus optional OSC-8 link)
+/// that paints it.
 #[derive(Clone, Debug)]
 pub struct Cell {
     pub text: String,
-    pub style: Style,
-    pub link: Option<Arc<Link>>,
+    pub pen: Pen,
 }
 
 /// A per-URL OSC-8 `id=` parameter: the first 7 hex chars of the URL's hash, so
@@ -67,8 +66,7 @@ impl Cell {
     pub fn styled(text: impl Into<String>, style: impl Into<Style>) -> Self {
         Self {
             text: text.into(),
-            style: style.into(),
-            link: None,
+            pen: style.into().into(),
         }
     }
 
@@ -88,26 +86,10 @@ impl Cell {
         let params = link_params(&url);
         Self {
             text: text.into(),
-            style: style.into().underline(),
-            link: Some(Arc::new(Link { url, params })),
+            pen: Pen::new()
+                .with_style(style.into().underline())
+                .with_link(Link { url, params }),
         }
-    }
-
-    pub(crate) fn paint(
-        &self,
-        surface: &mut impl TextSurface,
-        pos: Position,
-        text: &str,
-    ) -> Position {
-        let end = surface.set_str(pos, text, self.style);
-        if let Some(link) = &self.link {
-            for x in pos.x..end.x {
-                if let Some(cell) = surface.cell_mut(Position::new(x, pos.y)) {
-                    cell.set_link(Some(Arc::clone(link)));
-                }
-            }
-        }
-        end
     }
 
     /// A styled, clickable `#<number>` PR link.
@@ -123,6 +105,31 @@ pub struct Table {
 }
 
 impl Table {
+    /// A PR table: the `lead` columns, BRANCH when `show_branch` is set, then
+    /// the `tail` columns.
+    pub fn pr(lead: [&'static str; 4], show_branch: bool, tail: &[&'static str]) -> Self {
+        let mut header = Vec::from(lead);
+        if show_branch {
+            header.push("BRANCH");
+        }
+        header.extend(tail);
+        Self {
+            header,
+            rows: Vec::new(),
+        }
+    }
+
+    /// Add a row in the [`Table::pr`] layout: the `lead` cells, the dim
+    /// `branch` when the table shows BRANCH, then the `tail` cells.
+    pub fn push(&mut self, lead: [Cell; 4], branch: &str, tail: impl IntoIterator<Item = Cell>) {
+        let mut row = Vec::from(lead);
+        if self.column("BRANCH").is_some() {
+            row.push(Cell::styled(branch, Style::new().faint()));
+        }
+        row.extend(tail);
+        self.rows.push(row);
+    }
+
     fn column(&self, name: &str) -> Option<usize> {
         self.header.iter().position(|header| *header == name)
     }
@@ -429,7 +436,7 @@ pub fn paint_table_aligned(
             } else {
                 Cow::Borrowed(cell.text.as_str())
             };
-            cell.paint(s, Position::new(xs[i], y), text.as_ref());
+            s.set_str((xs[i], y), text.as_ref(), cell.pen.clone());
         }
     }
     top + 1 + table.rows.len() as u16
@@ -830,9 +837,9 @@ pub fn paint_help(s: &mut impl TextSurface, view: View, ascii: bool, top: u16) -
     match view {
         View::Mine => {
             for a in status::APPROVAL_ORDER {
-                let glyph = status::approval_glyph(a, ascii).to_string();
-                let color = status::fg(status::approval_style(a).1);
-                legend_row(s, &glyph, color, status::approval_meaning(a), &dim, y);
+                let mark = status::approval_mark(a, ascii);
+                let glyph = mark.glyph.to_string();
+                legend_row(s, &glyph, mark.style, mark.meaning, &dim, y);
                 y += 1;
             }
             let marker = status::conflict_marker(ascii).to_string();
@@ -848,9 +855,9 @@ pub fn paint_help(s: &mut impl TextSurface, view: View, ascii: bool, top: u16) -
         }
         View::Reviews => {
             for r in status::REVIEW_ORDER {
-                let glyph = status::review_glyph(r, ascii).to_string();
-                let color = status::fg(status::review_style(r).1);
-                legend_row(s, &glyph, color, status::review_meaning(r), &dim, y);
+                let mark = status::review_mark(r, ascii);
+                let glyph = mark.glyph.to_string();
+                legend_row(s, &glyph, mark.style, mark.meaning, &dim, y);
                 y += 1;
             }
         }
@@ -1029,7 +1036,7 @@ mod tests {
     fn padding_uses_display_width_for_glyphs() {
         // The check glyph is one display column but several bytes; the
         // following column must still line up by display width.
-        let glyph = status::approval_style(status::Approval::Approved).0;
+        let glyph = status::approval_mark(status::Approval::Approved, false).glyph;
         let table = Table {
             header: vec!["ST", "PR"],
             rows: vec![

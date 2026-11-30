@@ -421,56 +421,47 @@ pub fn fetch(
     let mut stop_after_rate_limit = errors.last().is_some_and(FetchError::rate_limited);
     for (i, tag) in tags.iter().enumerate().take(RELEASES) {
         let url = format!("{base_url}/releases/tag/{}", tag.name);
-        if stop_after_rate_limit {
+        let count = if stop_after_rate_limit {
             map.complete = false;
             errors.push(FetchError::Release {
                 tag: tag.name.clone(),
                 error: anyhow::anyhow!("skipped after GitHub rate limit"),
             });
-            releases.push(Release {
-                tag: tag.name.clone(),
-                count: None,
-                url,
-                published_at: tag.published_at.clone(),
-            });
-            continue;
-        }
-        let base = tags.get(i + 1).map(|t| t.name.as_str());
-        let (count, prs) = match range_mine(client, repo, me, base, &tag.name) {
-            Ok(result) => result,
-            Err(error) => {
-                map.complete = false;
-                let error = error.context(format!("counting release {}", tag.name));
-                stop_after_rate_limit = is_rate_limited(&error);
-                errors.push(FetchError::Release {
-                    tag: tag.name.clone(),
-                    error,
-                });
-                releases.push(Release {
-                    tag: tag.name.clone(),
-                    count: None,
-                    url,
-                    published_at: tag.published_at.clone(),
-                });
-                continue;
+            None
+        } else {
+            let base = tags.get(i + 1).map(|t| t.name.as_str());
+            match range_mine(client, repo, me, base, &tag.name) {
+                Ok((count, prs)) => {
+                    if count.capped {
+                        map.complete = false;
+                    }
+                    // Newest release first, and ranges are disjoint, so a PR maps
+                    // to the earliest release that ships it.
+                    for n in prs {
+                        map.releases
+                            .entry(i64::from(n))
+                            .or_insert_with(|| ReleaseRef {
+                                tag: tag.name.clone(),
+                                url: url.clone(),
+                            });
+                    }
+                    Some(count)
+                }
+                Err(error) => {
+                    map.complete = false;
+                    let error = error.context(format!("counting release {}", tag.name));
+                    stop_after_rate_limit = is_rate_limited(&error);
+                    errors.push(FetchError::Release {
+                        tag: tag.name.clone(),
+                        error,
+                    });
+                    None
+                }
             }
         };
-        if count.capped {
-            map.complete = false;
-        }
-        // Newest release first, and ranges are disjoint, so a PR maps to the
-        // earliest release that ships it.
-        for n in prs {
-            map.releases
-                .entry(i64::from(n))
-                .or_insert_with(|| ReleaseRef {
-                    tag: tag.name.clone(),
-                    url: url.clone(),
-                });
-        }
         releases.push(Release {
             tag: tag.name.clone(),
-            count: Some(count),
+            count,
             url,
             published_at: tag.published_at.clone(),
         });

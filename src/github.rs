@@ -221,6 +221,14 @@ fn secondary_limit(message: &str) -> bool {
         .contains("secondary rate limit")
 }
 
+/// A `retry-after` without an exhausted primary quota marks a secondary limit.
+fn retry_only(headers: &HeaderMap) -> bool {
+    headers.contains_key("retry-after")
+        && headers
+            .get("x-ratelimit-remaining")
+            .is_none_or(|value| value != "0")
+}
+
 /// An authenticated GitHub API client.
 #[derive(Clone)]
 pub struct Client {
@@ -289,12 +297,7 @@ impl Client {
                 .flatten()
                 .any(|err| err.kind.as_deref() == Some("RATE_LIMITED"));
         if limited {
-            let secondary = secondary
-                || (resp.headers().contains_key("retry-after")
-                    && resp
-                        .headers()
-                        .get("x-ratelimit-remaining")
-                        .is_none_or(|value| value != "0"));
+            let secondary = secondary || retry_only(resp.headers());
             self.observe_limit(Resource::Graphql, resp.headers(), secondary)?;
         }
         let data = env.into_data_with_errors();
@@ -475,12 +478,7 @@ impl Client {
         let status = resp.status();
         if status.is_client_error() || status.is_server_error() {
             if matches!(status.as_u16(), 403 | 429) {
-                let retry = resp.headers().contains_key("retry-after")
-                    && resp
-                        .headers()
-                        .get("x-ratelimit-remaining")
-                        .is_none_or(|value| value != "0");
-                self.observe_limit(resource, resp.headers(), retry)?;
+                self.observe_limit(resource, resp.headers(), retry_only(resp.headers()))?;
                 let bytes = resp
                     .body_mut()
                     .read_to_vec()

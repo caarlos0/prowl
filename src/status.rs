@@ -64,40 +64,39 @@ pub fn approval_of<'a>(
     }
 }
 
-/// Glyph + truecolor for an approval state.
-pub fn approval_style(a: Approval) -> (char, Color) {
-    match a {
-        Approval::RequiredApproved => ('\u{ee29}', GREEN), // check-double
-        Approval::Approved => ('\u{f00c}', GREEN),         // check
-        Approval::Pending => ('\u{f05e}', YELLOW),         // ban
+/// How a per-row state renders: its glyph (or ASCII letter), its color, and
+/// its one-line meaning for the help legend.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Mark {
+    pub glyph: char,
+    pub style: Style,
+    pub meaning: &'static str,
+}
+
+impl Mark {
+    fn new(
+        ascii: bool,
+        (glyph, letter, color, meaning): (char, char, Color, &'static str),
+    ) -> Self {
+        Self {
+            glyph: if ascii { letter } else { glyph },
+            style: fg(color),
+            meaning,
+        }
     }
 }
 
-/// ASCII fallback letter for an approval state.
-pub fn approval_ascii(a: Approval) -> char {
-    match a {
-        Approval::RequiredApproved => 'Y',
-        Approval::Approved => 'y',
-        Approval::Pending => 'n',
-    }
-}
-
-/// The approval glyph to render, honoring the ASCII toggle.
-pub fn approval_glyph(a: Approval, ascii: bool) -> char {
-    if ascii {
-        approval_ascii(a)
-    } else {
-        approval_style(a).0
-    }
-}
-
-/// One-line meaning of an approval state (for the help legend).
-pub fn approval_meaning(a: Approval) -> &'static str {
-    match a {
-        Approval::RequiredApproved => "all required reviews approved",
-        Approval::Approved => "a reviewer approved it",
-        Approval::Pending => "nobody has approved it yet",
-    }
+/// The mark of an approval state, honoring the ASCII toggle.
+pub fn approval_mark(a: Approval, ascii: bool) -> Mark {
+    Mark::new(
+        ascii,
+        match a {
+            // check-double, check, ban
+            Approval::RequiredApproved => ('\u{ee29}', 'Y', GREEN, "all required reviews approved"),
+            Approval::Approved => ('\u{f00c}', 'y', GREEN, "a reviewer approved it"),
+            Approval::Pending => ('\u{f05e}', 'n', YELLOW, "nobody has approved it yet"),
+        },
+    )
 }
 
 /// Whether a PR conflicts with its base branch. GitHub computes `mergeable` and
@@ -147,43 +146,30 @@ pub const REVIEW_ORDER: [ReviewState; 4] = [
     ReviewState::Reviewed,
 ];
 
-/// Glyph + truecolor for a review state — the Reviews view's per-row indicator.
-pub fn review_style(s: ReviewState) -> (char, Color) {
-    match s {
-        ReviewState::Awaiting => ('\u{F06E}', YELLOW), // eye: needs your review
-        ReviewState::ReReview => ('\u{F021}', PEACH),  // rotate: look again
-        ReviewState::Updated => ('\u{F0AA}', BLUE),    // arrow-up: new commits
-        ReviewState::Reviewed => ('\u{F00C}', GREEN),  // check: done
-    }
-}
-
-/// ASCII fallback letter for a review state (non-Nerd-Font / piped output).
-pub fn review_ascii(s: ReviewState) -> char {
-    match s {
-        ReviewState::Awaiting => 'a',
-        ReviewState::ReReview => '@',
-        ReviewState::Updated => '^',
-        ReviewState::Reviewed => 'v',
-    }
-}
-
-/// The review-state glyph to render, honoring the ASCII toggle.
-pub fn review_glyph(s: ReviewState, ascii: bool) -> char {
-    if ascii {
-        review_ascii(s)
-    } else {
-        review_style(s).0
-    }
-}
-
-/// One-line meaning of a review state (for the help legend).
-pub fn review_meaning(s: ReviewState) -> &'static str {
-    match s {
-        ReviewState::Awaiting => "review requested from you",
-        ReviewState::ReReview => "re-review requested after you reviewed",
-        ReviewState::Updated => "updated since your review — new commits",
-        ReviewState::Reviewed => "you've reviewed; nothing pending",
-    }
+/// The mark of a review state — the Reviews view's per-row indicator —
+/// honoring the ASCII toggle.
+pub fn review_mark(s: ReviewState, ascii: bool) -> Mark {
+    Mark::new(
+        ascii,
+        match s {
+            // eye: needs your review; rotate: look again; arrow-up: new commits;
+            // check: done
+            ReviewState::Awaiting => ('\u{F06E}', 'a', YELLOW, "review requested from you"),
+            ReviewState::ReReview => (
+                '\u{F021}',
+                '@',
+                PEACH,
+                "re-review requested after you reviewed",
+            ),
+            ReviewState::Updated => (
+                '\u{F0AA}',
+                '^',
+                BLUE,
+                "updated since your review — new commits",
+            ),
+            ReviewState::Reviewed => ('\u{F00C}', 'v', GREEN, "you've reviewed; nothing pending"),
+        },
+    )
 }
 
 /// A foreground style for a palette color.
@@ -331,23 +317,20 @@ mod tests {
 
     #[test]
     fn approval_palette_glyphs_colors_and_letters() {
+        let mark = |a, ascii| {
+            let m = approval_mark(a, ascii);
+            (m.glyph, m.style)
+        };
         assert_eq!(
-            approval_style(Approval::RequiredApproved),
-            ('\u{ee29}', GREEN)
+            mark(Approval::RequiredApproved, false),
+            ('\u{ee29}', fg(GREEN))
         );
-        assert_eq!(approval_style(Approval::Approved), ('\u{f00c}', GREEN));
-        assert_eq!(approval_style(Approval::Pending), ('\u{f05e}', YELLOW));
-        assert_eq!(approval_ascii(Approval::RequiredApproved), 'Y');
-        assert_eq!(approval_ascii(Approval::Approved), 'y');
-        assert_eq!(approval_ascii(Approval::Pending), 'n');
-        // The ASCII toggle picks the letter; otherwise the glyph.
-        assert_eq!(approval_glyph(Approval::RequiredApproved, true), 'Y');
-        assert_eq!(
-            approval_glyph(Approval::RequiredApproved, false),
-            '\u{ee29}'
-        );
-        assert_eq!(approval_glyph(Approval::Approved, true), 'y');
-        assert_eq!(approval_glyph(Approval::Approved, false), '\u{f00c}');
+        assert_eq!(mark(Approval::Approved, false), ('\u{f00c}', fg(GREEN)));
+        assert_eq!(mark(Approval::Pending, false), ('\u{f05e}', fg(YELLOW)));
+        // The ASCII toggle picks the letter and keeps the color.
+        assert_eq!(mark(Approval::RequiredApproved, true), ('Y', fg(GREEN)));
+        assert_eq!(mark(Approval::Approved, true), ('y', fg(GREEN)));
+        assert_eq!(mark(Approval::Pending, true), ('n', fg(YELLOW)));
     }
 
     #[test]
@@ -386,12 +369,12 @@ mod tests {
     fn review_letters_are_distinct_from_the_open_pr_letters() {
         let letters: Vec<char> = APPROVAL_ORDER
             .iter()
-            .map(|a| approval_ascii(*a))
+            .map(|a| approval_mark(*a, true).glyph)
             .chain([conflict_marker(true)])
             .collect();
         for r in REVIEW_ORDER {
             assert!(
-                !letters.contains(&review_ascii(r)),
+                !letters.contains(&review_mark(r, true).glyph),
                 "review letter for {r:?} collides with an open-PR letter"
             );
         }
@@ -470,16 +453,18 @@ mod tests {
 
     #[test]
     fn review_palette_glyphs_colors_and_letters() {
-        assert_eq!(review_style(ReviewState::Awaiting), ('\u{F06E}', YELLOW));
-        assert_eq!(review_style(ReviewState::ReReview), ('\u{F021}', PEACH));
-        assert_eq!(review_style(ReviewState::Updated), ('\u{F0AA}', BLUE));
-        assert_eq!(review_style(ReviewState::Reviewed), ('\u{F00C}', GREEN));
-        assert_eq!(review_ascii(ReviewState::Awaiting), 'a');
-        assert_eq!(review_ascii(ReviewState::ReReview), '@');
-        assert_eq!(review_ascii(ReviewState::Updated), '^');
-        assert_eq!(review_ascii(ReviewState::Reviewed), 'v');
-        // The ASCII toggle picks the letter; otherwise the glyph.
-        assert_eq!(review_glyph(ReviewState::Updated, true), '^');
-        assert_eq!(review_glyph(ReviewState::Updated, false), '\u{F0AA}');
+        let mark = |r, ascii| {
+            let m = review_mark(r, ascii);
+            (m.glyph, m.style)
+        };
+        assert_eq!(mark(ReviewState::Awaiting, false), ('\u{F06E}', fg(YELLOW)));
+        assert_eq!(mark(ReviewState::ReReview, false), ('\u{F021}', fg(PEACH)));
+        assert_eq!(mark(ReviewState::Updated, false), ('\u{F0AA}', fg(BLUE)));
+        assert_eq!(mark(ReviewState::Reviewed, false), ('\u{F00C}', fg(GREEN)));
+        // The ASCII toggle picks the letter and keeps the color.
+        assert_eq!(mark(ReviewState::Awaiting, true), ('a', fg(YELLOW)));
+        assert_eq!(mark(ReviewState::ReReview, true), ('@', fg(PEACH)));
+        assert_eq!(mark(ReviewState::Updated, true), ('^', fg(BLUE)));
+        assert_eq!(mark(ReviewState::Reviewed, true), ('v', fg(GREEN)));
     }
 }

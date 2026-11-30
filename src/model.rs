@@ -17,13 +17,14 @@ pub(crate) struct GraphqlData<T> {
     pub(crate) errors: Vec<GqlError>,
 }
 
-// ----------------------------------------------------------------------------
-// Merge queue
-// ----------------------------------------------------------------------------
-
-pub const QUEUE_QUERY: &str = r#"query($owner: String!, $name: String!) {
-  repository(owner: $owner, name: $name) {
-    defaultBranchRef {
+// Selections shared by several queries. Each macro expands to a string literal,
+// so `concat!` assembles every query at compile time.
+macro_rules! repository_selection {
+    ($rules:literal, $queue:literal) => {
+        concat!(
+            "  repository(owner: $owner, name: $name) {\n    defaultBranchRef",
+            $rules,
+            r#" {
       id
       refUpdateRule { requiredStatusCheckContexts }
       rules(first: 100) {
@@ -38,7 +39,9 @@ pub const QUEUE_QUERY: &str = r#"query($owner: String!, $name: String!) {
         }
       }
     }
-    mergeQueue {
+    mergeQueue"#,
+            $queue,
+            r#" {
       nextEntryEstimatedTimeToMerge
       entries(first: 100) {
         nodes {
@@ -59,7 +62,71 @@ pub const QUEUE_QUERY: &str = r#"query($owner: String!, $name: String!) {
       }
     }
   }
-}"#;
+"#
+        )
+    };
+}
+
+macro_rules! mine_search {
+    () => {
+        r#"  search(type: ISSUE, first: 5, after: $after, query: $q) @include(if: $includeMine) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      ... on PullRequest {
+        number title url mergeable mergeStateStatus isDraft updatedAt createdAt headRefName
+        baseRef { id }
+        reviewDecision
+        latestOpinionatedReviews(first: 100) { nodes { state } }
+        mergeQueueEntry { position state }
+        reviewThreads(first: 100) { totalCount nodes { isResolved } }
+        commits(last: 1) { nodes { commit { id statusCheckRollup { contexts(first: 1) {
+          checkRunCountsByState { state count }
+          statusContextCountsByState { state count }
+        } } } } }
+      }
+    }
+  }
+  mineMerged: search(type: ISSUE, first: $mergedLimit, query: $mineMerged) @include(if: $includeMineMerged) { nodes { ...merged } }
+"#
+    };
+}
+
+macro_rules! review_searches {
+    () => {
+        "  requested: search(type: ISSUE, first: 50, query: $requested) { issueCount nodes { ...rev } }
+  reviewed: search(type: ISSUE, first: 50, query: $reviewed) { issueCount nodes { ...rev } }
+"
+    };
+}
+
+macro_rules! review_fragment {
+    () => {
+        "fragment rev on PullRequest {
+  number title url headRefName isDraft updatedAt
+  author { login }
+  commits(last: 1) { nodes { commit { committedDate } } }
+  reviews(author: $me, first: 20, states: [APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED]) { nodes { submittedAt } }
+}"
+    };
+}
+
+macro_rules! merged_fragment {
+    () => {
+        "fragment merged on PullRequest {
+  number title url headRefName mergedAt author { login }
+}"
+    };
+}
+
+// ----------------------------------------------------------------------------
+// Merge queue
+// ----------------------------------------------------------------------------
+
+pub const QUEUE_QUERY: &str = concat!(
+    "query($owner: String!, $name: String!) {\n",
+    repository_selection!("", ""),
+    "}"
+);
 
 #[derive(Debug, Deserialize)]
 pub struct QueueData {
@@ -329,136 +396,31 @@ fn apply_queue_required(
 // My open PRs
 // ----------------------------------------------------------------------------
 
-pub const MINE_QUERY: &str = r#"query($owner: String!, $name: String!, $q: String!, $after: String, $includeDefaultBranchRef: Boolean!, $includeQueue: Boolean!, $includeMine: Boolean!, $mineMerged: String!, $mergedLimit: Int!, $includeMineMerged: Boolean!) {
-  repository(owner: $owner, name: $name) {
-    defaultBranchRef @include(if: $includeDefaultBranchRef) {
-      id
-      refUpdateRule { requiredStatusCheckContexts }
-      rules(first: 100) {
-        pageInfo { hasNextPage endCursor }
-        nodes {
-          parameters {
-            __typename
-            ... on RequiredStatusChecksParameters {
-              requiredStatusChecks { context integrationId }
-            }
-          }
-        }
-      }
-    }
-    mergeQueue @include(if: $includeQueue) {
-      nextEntryEstimatedTimeToMerge
-      entries(first: 100) {
-        nodes {
-          position
-          enqueuedAt
-          headCommit {
-            id
-            statusCheckRollup {
-              contexts(first: 40) {
-                checkRunCountsByState { state count }
-                statusContextCountsByState { state count }
-                nodes { ... on CheckRun { startedAt } }
-              }
-            }
-          }
-          pullRequest { number title url headRefName baseRef { id } author { login } }
-        }
-      }
-    }
-  }
-  search(type: ISSUE, first: 5, after: $after, query: $q) @include(if: $includeMine) {
-    pageInfo { hasNextPage endCursor }
-    nodes {
-      ... on PullRequest {
-        number title url mergeable mergeStateStatus isDraft updatedAt createdAt headRefName
-        baseRef { id }
-        reviewDecision
-        latestOpinionatedReviews(first: 100) { nodes { state } }
-        mergeQueueEntry { position state }
-        reviewThreads(first: 100) { totalCount nodes { isResolved } }
-        commits(last: 1) { nodes { commit { id statusCheckRollup { contexts(first: 1) {
-          checkRunCountsByState { state count }
-          statusContextCountsByState { state count }
-        } } } } }
-      }
-    }
-  }
-  mineMerged: search(type: ISSUE, first: $mergedLimit, query: $mineMerged) @include(if: $includeMineMerged) { nodes { ...merged } }
-}
-fragment merged on PullRequest {
-  number title url headRefName mergedAt author { login }
-}"#;
+pub const MINE_QUERY: &str = concat!(
+    "query($owner: String!, $name: String!, $q: String!, $after: String, $includeDefaultBranchRef: Boolean!, $includeQueue: Boolean!, $includeMine: Boolean!, $mineMerged: String!, $mergedLimit: Int!, $includeMineMerged: Boolean!) {\n",
+    repository_selection!(
+        " @include(if: $includeDefaultBranchRef)",
+        " @include(if: $includeQueue)"
+    ),
+    mine_search!(),
+    "}\n",
+    merged_fragment!(),
+);
 
-const WATCH_MINE_REVIEWS_QUERY: &str = r#"query($owner: String!, $name: String!, $q: String!, $after: String, $includeDefaultBranchRef: Boolean!, $includeQueue: Boolean!, $includeMine: Boolean!, $me: String!, $requested: String!, $reviewed: String!, $reviewedMerged: String!, $mineMerged: String!, $mergedLimit: Int!, $includeMineMerged: Boolean!) {
-  repository(owner: $owner, name: $name) {
-    defaultBranchRef @include(if: $includeDefaultBranchRef) {
-      id
-      refUpdateRule { requiredStatusCheckContexts }
-      rules(first: 100) {
-        pageInfo { hasNextPage endCursor }
-        nodes {
-          parameters {
-            __typename
-            ... on RequiredStatusChecksParameters {
-              requiredStatusChecks { context integrationId }
-            }
-          }
-        }
-      }
-    }
-    mergeQueue @include(if: $includeQueue) {
-      nextEntryEstimatedTimeToMerge
-      entries(first: 100) {
-        nodes {
-          position
-          enqueuedAt
-          headCommit {
-            id
-            statusCheckRollup {
-              contexts(first: 40) {
-                checkRunCountsByState { state count }
-                statusContextCountsByState { state count }
-                nodes { ... on CheckRun { startedAt } }
-              }
-            }
-          }
-          pullRequest { number title url headRefName baseRef { id } author { login } }
-        }
-      }
-    }
-  }
-  search(type: ISSUE, first: 5, after: $after, query: $q) @include(if: $includeMine) {
-    pageInfo { hasNextPage endCursor }
-    nodes {
-      ... on PullRequest {
-        number title url mergeable mergeStateStatus isDraft updatedAt createdAt headRefName
-        baseRef { id }
-        reviewDecision
-        latestOpinionatedReviews(first: 100) { nodes { state } }
-        mergeQueueEntry { position state }
-        reviewThreads(first: 100) { totalCount nodes { isResolved } }
-        commits(last: 1) { nodes { commit { id statusCheckRollup { contexts(first: 1) {
-          checkRunCountsByState { state count }
-          statusContextCountsByState { state count }
-        } } } } }
-      }
-    }
-  }
-  requested: search(type: ISSUE, first: 50, query: $requested) { issueCount nodes { ...watchReview } }
-  reviewed: search(type: ISSUE, first: 50, query: $reviewed) { issueCount nodes { ...watchReview } }
-  reviewedMerged: search(type: ISSUE, first: $mergedLimit, query: $reviewedMerged) { nodes { ...watchMerged } }
-  mineMerged: search(type: ISSUE, first: $mergedLimit, query: $mineMerged) @include(if: $includeMineMerged) { nodes { ...watchMerged } }
-}
-fragment watchReview on PullRequest {
-  number title url headRefName isDraft updatedAt
-  author { login }
-  commits(last: 1) { nodes { commit { committedDate } } }
-  reviews(author: $me, first: 20, states: [APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED]) { nodes { submittedAt } }
-}
-fragment watchMerged on PullRequest {
-  number title url headRefName mergedAt author { login }
-}"#;
+const WATCH_MINE_REVIEWS_QUERY: &str = concat!(
+    "query($owner: String!, $name: String!, $q: String!, $after: String, $includeDefaultBranchRef: Boolean!, $includeQueue: Boolean!, $includeMine: Boolean!, $me: String!, $requested: String!, $reviewed: String!, $reviewedMerged: String!, $mineMerged: String!, $mergedLimit: Int!, $includeMineMerged: Boolean!) {\n",
+    repository_selection!(
+        " @include(if: $includeDefaultBranchRef)",
+        " @include(if: $includeQueue)"
+    ),
+    mine_search!(),
+    review_searches!(),
+    "  reviewedMerged: search(type: ISSUE, first: $mergedLimit, query: $reviewedMerged) { nodes { ...merged } }\n",
+    "}\n",
+    review_fragment!(),
+    "\n",
+    merged_fragment!(),
+);
 
 #[derive(Debug, Deserialize)]
 pub struct MineData {
@@ -1976,32 +1938,23 @@ fn alias_errors(errors: &[GqlError], aliases: &[&str], known_roots: &[&str]) -> 
 // ----------------------------------------------------------------------------
 
 /// Standalone Reviews and merged searches when the combined watch query is not selected.
-pub const REVIEWS_QUERY: &str = r#"query($me: String!, $requested: String!, $reviewed: String!, $reviewedMerged: String!, $mergedLimit: Int!) {
-  requested: search(type: ISSUE, first: 50, query: $requested) { issueCount nodes { ...rev } }
-  reviewed: search(type: ISSUE, first: 50, query: $reviewed) { issueCount nodes { ...rev } }
-  reviewedMerged: search(type: ISSUE, first: $mergedLimit, query: $reviewedMerged) { nodes { ...merged } }
-}
-fragment rev on PullRequest {
-  number title url headRefName isDraft updatedAt
-  author { login }
-  commits(last: 1) { nodes { commit { committedDate } } }
-  reviews(author: $me, first: 20, states: [APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED]) { nodes { submittedAt } }
-}
-fragment merged on PullRequest {
-  number title url headRefName mergedAt author { login }
-}"#;
+pub const REVIEWS_QUERY: &str = concat!(
+    "query($me: String!, $requested: String!, $reviewed: String!, $reviewedMerged: String!, $mergedLimit: Int!) {\n",
+    review_searches!(),
+    "  reviewedMerged: search(type: ISSUE, first: $mergedLimit, query: $reviewedMerged) { nodes { ...merged } }\n",
+    "}\n",
+    review_fragment!(),
+    "\n",
+    merged_fragment!(),
+);
 
 #[cfg(test)]
-const REVIEWS_ONLY_QUERY: &str = r#"query($me: String!, $requested: String!, $reviewed: String!) {
-  requested: search(type: ISSUE, first: 50, query: $requested) { issueCount nodes { ...rev } }
-  reviewed: search(type: ISSUE, first: 50, query: $reviewed) { issueCount nodes { ...rev } }
-}
-fragment rev on PullRequest {
-  number title url headRefName isDraft updatedAt
-  author { login }
-  commits(last: 1) { nodes { commit { committedDate } } }
-  reviews(author: $me, first: 20, states: [APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED]) { nodes { submittedAt } }
-}"#;
+const REVIEWS_ONLY_QUERY: &str = concat!(
+    "query($me: String!, $requested: String!, $reviewed: String!) {\n",
+    review_searches!(),
+    "}\n",
+    review_fragment!(),
+);
 
 #[derive(Debug, Deserialize)]
 pub struct ReviewsData {

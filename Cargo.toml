@@ -17,7 +17,7 @@ ctrlc = { version = "3.5.2", features = ["termination"] }
 keyring = { version = "^3", default-features = false, features = ["apple-native", "windows-native"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
-uncurses = { git = "https://github.com/aymanbagabas/uncurses", rev = "f5fe1732c39dca98e77f3fd6089f18d9ac9d4e1e" }
+uncurses = { git = "https://github.com/aymanbagabas/uncurses", rev = "6088053cc225fa7a89d45f137f7a0d13cec6def2" }
 ureq = { version = "3.3.0", default-features = false, features = ["json", "rustls"] }
 
 [dev-dependencies]
