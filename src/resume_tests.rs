@@ -36,6 +36,7 @@ fn lifecycle() {
         ("bad-token-utf8", 0, 0),
         ("no-token", 0, 0),
         ("once", 0, 0),
+        ("once-apple-color", 0, 0),
     ] {
         let output = child_output(case);
         assert_eq!(
@@ -52,6 +53,9 @@ fn lifecycle() {
         if case == "drain-capabilities" {
             assert!(!output.contains("\x1b[?2048h"), "{case}: {output:?}");
         }
+        if case == "once-apple-color" {
+            assert!(output.contains("38;2;180;190;254"), "{case}: {output:?}");
+        }
         if matches!(
             case,
             "invalid" | "oversize" | "bad-token" | "bad-token-utf8"
@@ -67,7 +71,7 @@ fn lifecycle() {
         // Only the watch probes the terminal; its batch ends with Primary DA.
         assert_eq!(
             output.contains("\x1b[c"),
-            case != "once",
+            !case.starts_with("once"),
             "{case}: {output:?}"
         );
     }
@@ -118,12 +122,13 @@ fn child_output(case: &str) -> String {
             command.env("OSC7577_TOKEN", TOKEN);
         }
     }
-    if case == "apple-color" {
+    if matches!(case, "apple-color" | "once-apple-color") {
         command
             .env("TERM_PROGRAM", "Apple_Terminal")
             .env("TERM_PROGRAM_VERSION", "470")
             .env("TERM", "xterm")
-            .env_remove("COLORTERM");
+            .env_remove("COLORTERM")
+            .env_remove("NO_COLOR");
     }
     let mut child = command.spawn().unwrap();
     drop(command);
@@ -151,6 +156,10 @@ fn run_child(case: &str) {
     let cli = Cli::try_parse_from(["prowl", "--no-cache"]).unwrap();
     let repo = Repo::parse("owner/project").unwrap();
     let (client, _) = github::fake::client([]);
+    if case == "once-apple-color" {
+        once_apple_color(&repo);
+        return;
+    }
     if case == "once" {
         let _ = run_once_interactive(Terminal::stdio(), &cli, &client, &repo);
         return;
@@ -221,13 +230,7 @@ fn run_child(case: &str) {
             assert!(app.program.screen().synchronized_output());
         }
         "drain-capabilities" => assert_drained(&mut app),
-        "apple-color" => {
-            // Terminal.app skips the mode queries but answers Primary DA, which
-            // completes the batch and applies the version-based upgrade.
-            app.handle_event(&Event::PrimaryDeviceAttributes(vec![Some(1), Some(2)]))
-                .unwrap();
-            assert_eq!(app.program.screen().color_profile(), Profile::TrueColor);
-        }
+        "apple-color" => assert_apple_color(&mut app),
         "signal" => {
             TERMINATION_REQUESTED.store(true, Ordering::Release);
             app.run().unwrap();
@@ -254,6 +257,25 @@ fn run_child(case: &str) {
         _ => panic!("unknown case: {case}"),
     }
     app.stop().unwrap();
+}
+
+fn once_apple_color(repo: &Repo) {
+    let cli = Cli::try_parse_from(["prowl", "--no-cache", "--once", "--view", "reviews"]).unwrap();
+    let (client, _) = github::fake::client([
+        ("GET /user".to_string(), r#"{"login":"me"}"#.to_string()),
+        (
+            "POST /graphql".to_string(),
+            r#"{"data":{"requested":{"issueCount":0,"nodes":[]},"reviewed":{"issueCount":0,"nodes":[]},"reviewedMerged":{"nodes":[]}}}"#.to_string(),
+        ),
+    ]);
+    run_once_interactive(Terminal::stdio(), &cli, &client, repo).unwrap();
+}
+
+fn assert_apple_color(app: &mut App<'_>) {
+    assert_eq!(app.program.screen().color_profile(), Profile::TrueColor);
+    app.handle_event(&Event::PrimaryDeviceAttributes(vec![Some(1), Some(2)]))
+        .unwrap();
+    assert_eq!(app.program.screen().color_profile(), Profile::TrueColor);
 }
 
 fn assert_drained(app: &mut App<'_>) {

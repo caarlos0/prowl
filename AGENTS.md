@@ -437,8 +437,9 @@ Primary DA reply completes it, applies it once with
 keeps the old width policy. The DECRPM 2026 answer is what
 enables **synchronized output**, so a frame that clears first (a resize) is
 presented atomically rather than seen half-drawn. The same query also adopts
-grapheme clustering, in-band resize, the measured ambiguous width, and
-Terminal.app's true color where the terminal supports them. `App::stop` reads
+grapheme clustering, in-band resize, and the measured ambiguous width where the
+terminal supports them. Terminal.app true color is detected from the environment
+at startup, including for `--once`. `App::stop` reads
 outstanding replies for up to 300 ms before teardown without applying them, so
 it does not enable modes that can send more replies while the app exits. Replies
 that arrive after the wait can still reach the shell as typed input.
