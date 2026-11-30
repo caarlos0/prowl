@@ -1245,28 +1245,15 @@ fn fetch_mine_reviews_sections(
     }
 }
 
-/// Paint one PR section onto `s` at row `top`: a counted header (with an optional
-/// dim note), then either its table or, when empty, a dim placeholder.
-/// Returns the next free row.
-#[allow(clippy::too_many_arguments)]
-fn paint_section(
-    s: &mut impl TextSurface,
-    title: &str,
+/// One section of a view: its header, its row count, and its table (absent
+/// when the section has no rows, so a dim placeholder is painted instead).
+struct SectionSpec<'a> {
+    title: &'a str,
     accent: Color,
-    count: impl std::fmt::Display,
-    note: Option<&str>,
-    empty_msg: &str,
-    table: Option<&render::Table>,
-    alignment: &render::TableAlignment,
-    ascii: bool,
-    top: u16,
-) -> u16 {
-    let y = render::paint_header(s, title, accent, Some(&count.to_string()), note, ascii, top);
-    let y = match table {
-        Some(table) => render::paint_table_aligned(s, table, alignment, ascii, y),
-        None => render::paint_dim_at(s, empty_msg, render::ROW_INDENT, y),
-    };
-    y + 1
+    count: String,
+    note: Option<String>,
+    empty: &'a str,
+    table: Option<render::Table>,
 }
 
 fn table_state(s: &impl TextSurface, tables: &[&render::Table]) -> (render::TableAlignment, bool) {
@@ -1277,45 +1264,63 @@ fn table_state(s: &impl TextSurface, tables: &[&render::Table]) -> (render::Tabl
     (alignment, compact)
 }
 
-/// Whether `table` has a `local`-th row — i.e. whether the selection landed on
-/// this section. Nothing is marked on the row itself: `paint_body` highlights
-/// the screen row once the whole body is painted.
-fn selects_row(table: Option<&render::Table>, local: usize) -> bool {
-    table.is_some_and(|t| t.rows.len() > local)
-}
-
-/// The screen row of a table's `local`-th data row, in a section painted from
-/// row `top`: the section header, then the table's own header row, then the data.
-/// Lets a view report where it drew the caret so the frame can scroll to it.
-fn caret_row(top: u16, local: usize) -> u16 {
-    top + 2 + local as u16
-}
-
-fn mine_selection(
-    selected: Option<usize>,
-    prs: usize,
-    queue: usize,
-    merged: usize,
-) -> (Option<usize>, Option<usize>, Option<usize>, Option<usize>) {
-    let Some(selected) = selected else {
-        return (None, None, None, None);
-    };
-    if selected < prs {
-        (Some(selected), None, None, None)
-    } else if selected < prs + queue {
-        (None, Some(selected - prs), None, None)
-    } else if selected < prs + queue + merged {
-        (None, None, Some(selected - prs - queue), None)
-    } else {
-        (None, None, None, Some(selected - prs - queue - merged))
+/// Paint `sections` from row `top` with shared column alignment. `selected`
+/// indexes rows across the sections in order; the selected row is reported
+/// here and highlighted by `paint_body` once the whole body is painted.
+/// Returns the next free row, the selected screen row, whether the width hid
+/// information, and the selection index left past the last section.
+fn paint_sections(
+    s: &mut impl TextSurface,
+    sections: &[SectionSpec],
+    mut selected: Option<usize>,
+    ascii: bool,
+    top: u16,
+    row_positions: &mut Vec<u16>,
+) -> (u16, Option<u16>, bool, Option<usize>) {
+    let tables: Vec<&render::Table> = sections.iter().filter_map(|x| x.table.as_ref()).collect();
+    let (alignment, compact) = table_state(s, &tables);
+    let mut y = top;
+    let mut caret = None;
+    for section in sections {
+        let rows = section.table.as_ref().map_or(0, |table| table.rows.len());
+        // Data rows start below the section header and the table's own header.
+        let first = y + 2;
+        row_positions.extend((0..rows).map(|local| first + local as u16));
+        selected = match selected {
+            Some(local) if local < rows => {
+                caret = Some(first + local as u16);
+                None
+            }
+            other => other.map(|index| index - rows),
+        };
+        y = render::paint_header(
+            s,
+            section.title,
+            section.accent,
+            Some(&section.count),
+            section.note.as_deref(),
+            ascii,
+            y,
+        );
+        y = match &section.table {
+            Some(table) => render::paint_table_aligned(s, table, &alignment, ascii, y),
+            None => render::paint_dim_at(s, section.empty, render::ROW_INDENT, y),
+        } + 1;
     }
+    (y, caret, compact, selected)
+}
+
+fn partial_note(warnings: &[FetchScope], scope: FetchScope) -> Option<String> {
+    warnings
+        .contains(&scope)
+        .then(|| "partial data".to_string())
 }
 
 /// The Mine view: My open PRs, Merge Queue, My merged PRs, then My Shipments.
 /// Each enabled section shows its header and full count.
-/// Empty sections show a dim placeholder. Returns the next free row and the
-/// selected row, if any.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+/// Empty sections show a dim placeholder. Returns the next free row, the
+/// selected row, if any, and whether the width hid information.
+#[allow(clippy::too_many_arguments)]
 fn paint_mine(
     s: &mut impl TextSurface,
     sections: &Sections,
@@ -1329,105 +1334,58 @@ fn paint_mine(
     row_positions: &mut Vec<u16>,
 ) -> (u16, Option<u16>, bool) {
     let queue_rows = sections.queue.as_deref().filter(|_| visible.queue);
-    let prs_rows = sections.prs.as_deref().filter(|_| visible.prs).map(|rows| {
-        match queue_rows.filter(|queue| !queue.is_empty()) {
+    let mut specs = Vec::new();
+    if let Some(rows) = sections.prs.as_deref().filter(|_| visible.prs) {
+        let rows = match queue_rows.filter(|queue| !queue.is_empty()) {
             Some(queue) => Cow::Owned(prs::without_queued(rows.to_vec(), queue)),
             None => Cow::Borrowed(rows),
-        }
-    });
-    let prs_table = prs_rows
-        .as_deref()
-        .filter(|r| !r.is_empty())
-        .map(|rows| prs::to_table(rows, ascii, &changes.status_changed, show_branch));
-    let queue_table = queue_rows
-        .filter(|r| !r.is_empty())
-        .map(|rows| queue::to_table(rows, ascii, show_branch));
-    let merged_rows = sections.merged.as_deref().filter(|_| visible.merged);
-    let merged_table = merged_rows
-        .filter(|r| !r.is_empty())
-        .map(|rows| merged::to_table(rows, ascii, &changes.newly_merged, show_branch));
-    let tables: Vec<&render::Table> = [&prs_table, &queue_table, &merged_table]
-        .into_iter()
-        .flatten()
-        .collect();
-    let (alignment, compact) = table_state(s, &tables);
-    let np = prs_rows.as_deref().map_or(0, <[prs::PrRow]>::len);
-    let nq = queue_rows.map_or(0, <[queue::QueueRow]>::len);
-    let nm = merged_rows.map_or(0, <[merged::MergedRow]>::len);
-    let (prs_sel, queue_sel, merged_sel, ship_sel) = mine_selection(selected, np, nq, nm);
-    let prs_sel = prs_sel.filter(|&local| selects_row(prs_table.as_ref(), local));
-    let queue_sel = queue_sel.filter(|&local| selects_row(queue_table.as_ref(), local));
-    let merged_sel = merged_sel.filter(|&local| selects_row(merged_table.as_ref(), local));
-
-    let mut y = top;
-    let mut caret = None;
-    if let Some(rows) = prs_rows.as_deref() {
-        row_positions.extend((0..rows.len()).map(|local| caret_row(y, local)));
-        caret = caret.or(prs_sel.map(|l| caret_row(y, l)));
-        y = paint_section(
-            s,
-            "My open PRs",
-            status::GREEN,
-            rows.len(),
-            warnings
-                .contains(&FetchScope::Mine)
-                .then_some("partial data"),
-            "No open PRs.",
-            prs_table.as_ref(),
-            &alignment,
-            ascii,
-            y,
-        );
+        };
+        specs.push(SectionSpec {
+            title: "My open PRs",
+            accent: status::GREEN,
+            count: rows.len().to_string(),
+            note: partial_note(warnings, FetchScope::Mine),
+            empty: "No open PRs.",
+            table: (!rows.is_empty())
+                .then(|| prs::to_table(&rows, ascii, &changes.status_changed, show_branch)),
+        });
     }
     if let Some(rows) = queue_rows {
-        row_positions.extend((0..rows.len()).map(|local| caret_row(y, local)));
         // The queue-level ETA (time until a newly added entry would merge) rides
         // alongside the header as a dim note.
-        caret = caret.or(queue_sel.map(|l| caret_row(y, l)));
         let eta = sections.queue_next_eta.map(|secs| {
             format!(
                 "~{} to merge",
                 timefmt::eta(Duration::from_secs(secs.max(0) as u64))
             )
         });
-        let warning = warnings.contains(&FetchScope::Queue);
-        let note = match (eta.as_deref(), warning) {
+        let note = match (eta, warnings.contains(&FetchScope::Queue)) {
             (Some(eta), true) => Some(format!("{eta}; partial data")),
-            (Some(eta), false) => Some(eta.to_string()),
+            (eta, false) => eta,
             (None, true) => Some("partial data".to_string()),
-            (None, false) => None,
         };
-        y = paint_section(
-            s,
-            "Merge Queue",
-            status::PEACH,
-            rows.len(),
-            note.as_deref(),
-            "No merge queue.",
-            queue_table.as_ref(),
-            &alignment,
-            ascii,
-            y,
-        );
+        specs.push(SectionSpec {
+            title: "Merge Queue",
+            accent: status::PEACH,
+            count: rows.len().to_string(),
+            note,
+            empty: "No merge queue.",
+            table: (!rows.is_empty()).then(|| queue::to_table(rows, ascii, show_branch)),
+        });
     }
-    if let Some(rows) = merged_rows {
-        row_positions.extend((0..rows.len()).map(|local| caret_row(y, local)));
-        caret = caret.or(merged_sel.map(|l| caret_row(y, l)));
-        y = paint_section(
-            s,
-            "My merged PRs",
-            status::MAUVE,
-            rows.len(),
-            warnings
-                .contains(&FetchScope::Merged)
-                .then_some("partial data"),
-            "No recent merged PRs.",
-            merged_table.as_ref(),
-            &alignment,
-            ascii,
-            y,
-        );
+    if let Some(rows) = sections.merged.as_deref().filter(|_| visible.merged) {
+        specs.push(SectionSpec {
+            title: "My merged PRs",
+            accent: status::MAUVE,
+            count: rows.len().to_string(),
+            note: partial_note(warnings, FetchScope::Merged),
+            empty: "No recent merged PRs.",
+            table: (!rows.is_empty())
+                .then(|| merged::to_table(rows, ascii, &changes.newly_merged, show_branch)),
+        });
     }
+    let (mut y, mut caret, compact, ship_sel) =
+        paint_sections(s, &specs, selected, ascii, top, row_positions);
     if visible.shipments
         && let Some(stats) = &sections.commits
     {
@@ -1453,82 +1411,35 @@ fn paint_reviews(
     top: u16,
     row_positions: &mut Vec<u16>,
 ) -> (u16, Option<u16>, bool) {
-    let open_table = sections
-        .reviews
-        .as_ref()
-        .filter(|_| visible.reviews)
-        .filter(|r| !r.is_empty())
-        .map(|rows| reviews::open_to_table(rows, ascii, show_branch));
-    let merged_table = sections
-        .reviewed_merged
-        .as_ref()
-        .filter(|_| visible.reviewed_merged)
-        .filter(|r| !r.is_empty())
-        .map(|rows| reviews::merged_to_table(rows, ascii, show_branch));
-    let tables: Vec<&render::Table> = [&open_table, &merged_table].into_iter().flatten().collect();
-    let (alignment, compact) = table_state(s, &tables);
-    // The open reviews come first, then the reviewed & merged rows, so a
-    // selection index past the open rows indexes the latter.
-    let (mut open_sel, mut merged_sel) = (None, None);
-    if let Some(sel) = selected {
-        let nr = if visible.reviews {
-            sections.reviews.as_ref().map_or(0, Vec::len)
-        } else {
-            0
-        };
-        if sel < nr {
-            open_sel = selects_row(open_table.as_ref(), sel).then_some(sel);
-        } else {
-            let local = sel - nr;
-            merged_sel = selects_row(merged_table.as_ref(), local).then_some(local);
-        }
-    }
-
-    let mut y = top;
-    let mut caret = None;
-    if visible.reviews
-        && let Some(rows) = &sections.reviews
-    {
-        row_positions.extend((0..rows.len()).map(|local| caret_row(y, local)));
-        caret = open_sel.map(|l| caret_row(y, l));
-        y = paint_section(
-            s,
-            "Reviews",
-            status::LAVENDER,
-            sections.reviews_total.map_or_else(
+    let mut specs = Vec::new();
+    if let Some(rows) = sections.reviews.as_ref().filter(|_| visible.reviews) {
+        specs.push(SectionSpec {
+            title: "Reviews",
+            accent: status::LAVENDER,
+            count: sections.reviews_total.map_or_else(
                 || rows.len().to_string(),
                 |total| format!("{} of {total}", rows.len()),
             ),
-            warnings
-                .contains(&FetchScope::Reviews)
-                .then_some("partial data"),
-            "No PRs to review.",
-            open_table.as_ref(),
-            &alignment,
-            ascii,
-            y,
-        );
+            note: partial_note(warnings, FetchScope::Reviews),
+            empty: "No PRs to review.",
+            table: (!rows.is_empty()).then(|| reviews::open_to_table(rows, ascii, show_branch)),
+        });
     }
-    if visible.reviewed_merged
-        && let Some(rows) = &sections.reviewed_merged
+    if let Some(rows) = sections
+        .reviewed_merged
+        .as_ref()
+        .filter(|_| visible.reviewed_merged)
     {
-        row_positions.extend((0..rows.len()).map(|local| caret_row(y, local)));
-        caret = caret.or(merged_sel.map(|l| caret_row(y, l)));
-        y = paint_section(
-            s,
-            "Reviewed & merged",
-            status::MAUVE,
-            rows.len(),
-            warnings
-                .contains(&FetchScope::ReviewedMerged)
-                .then_some("partial data"),
-            "No reviewed PRs merged recently.",
-            merged_table.as_ref(),
-            &alignment,
-            ascii,
-            y,
-        );
+        specs.push(SectionSpec {
+            title: "Reviewed & merged",
+            accent: status::MAUVE,
+            count: rows.len().to_string(),
+            note: partial_note(warnings, FetchScope::ReviewedMerged),
+            empty: "No reviewed PRs merged recently.",
+            table: (!rows.is_empty()).then(|| reviews::merged_to_table(rows, ascii, show_branch)),
+        });
     }
+    let (y, caret, compact, _) = paint_sections(s, &specs, selected, ascii, top, row_positions);
     (y, caret, compact)
 }
 
