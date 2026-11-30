@@ -117,14 +117,10 @@ pub fn to_table(rows: &[PrRow], ascii: bool, highlight: &HashSet<i64>, show_bran
             Cell::plain(r.title.clone())
         };
         // A draft's number is dimmed: it can't merge whatever the glyph says.
-        let pr_style = if r.is_draft {
-            dim.clone()
-        } else {
-            status::fg(BLUE)
-        };
-        let pr = Cell::pr(r.number, r.url.clone(), &pr_style);
+        let pr_style = if r.is_draft { dim } else { status::fg(BLUE) };
+        let pr = Cell::pr(r.number, r.url.clone(), pr_style);
         let threads = if r.unresolved == 0 {
-            Cell::styled("0".to_string(), &dim)
+            Cell::styled("0".to_string(), dim)
         } else {
             let capped = if r.unresolved_capped { "+" } else { "" };
             Cell::styled(
@@ -135,7 +131,7 @@ pub fn to_table(rows: &[PrRow], ascii: bool, highlight: &HashSet<i64>, show_bran
 
         let mut row = vec![mark, approval, pr, title];
         if show_branch {
-            row.push(Cell::styled(r.branch.clone(), &dim));
+            row.push(Cell::styled(r.branch.clone(), dim));
         }
         row.extend([
             threads,

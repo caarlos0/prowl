@@ -40,6 +40,7 @@ fn command(url: &str) -> std::io::Result<Command> {
     command
         .args(args)
         .arg(url)
+        .env_remove(uncurses::ansi::program_resume::TOKEN_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -49,6 +50,18 @@ fn command(url: &str) -> std::io::Result<Command> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opener_does_not_inherit_resume_token() {
+        assert!(
+            command("https://example.com")
+                .unwrap()
+                .get_envs()
+                .any(|(key, value)| {
+                    key == uncurses::ansi::program_resume::TOKEN_ENV && value.is_none()
+                })
+        );
+    }
 
     #[test]
     fn opener_matches_platform() {

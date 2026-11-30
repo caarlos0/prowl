@@ -142,6 +142,11 @@ Use the mouse wheel to scroll. Click a row to select it, click a PR number,
 release tag, or `upcoming` to open that link, and click a tab to switch views.
 Most terminals let you hold `Shift` to select text.
 
+On terminals that support OSC 7577, watch mode reports its command-line
+arguments, repository, active view, and working directory for resume. The
+terminal can restart prowl after it closes. Config and environment are read
+again on restart; filters, selection, and unread markers are not restored.
+
 `Shift+Enter` needs a terminal that supports the Kitty keyboard protocol.
 Otherwise it acts like `Enter`. Copying uses OSC 52. In tmux, set
 `set -g set-clipboard on`.

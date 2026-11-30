@@ -63,8 +63,8 @@ pub fn to_table(
         // An unknown release lookup must not look like a confirmed unshipped PR.
         let release = match &r.release {
             Some(rr) => Cell::link(rr.tag.clone(), rr.url.clone()),
-            None if r.release_unknown => Cell::styled("?".to_string(), &dim),
-            None => Cell::styled("\u{2014}".to_string(), &dim),
+            None if r.release_unknown => Cell::styled("?".to_string(), dim),
+            None => Cell::styled("\u{2014}".to_string(), dim),
         };
         let mut row = vec![
             render::change_marker(highlight.contains(&r.number), ascii),
@@ -76,11 +76,11 @@ pub fn to_table(
             Cell::plain(r.title.clone()),
         ];
         if show_branch {
-            row.push(Cell::styled(r.branch.clone(), &dim));
+            row.push(Cell::styled(r.branch.clone(), dim));
         }
         row.extend([
             release,
-            Cell::styled(timefmt::age_of(r.merged_at.as_deref()), &dim),
+            Cell::styled(timefmt::age_of(r.merged_at.as_deref()), dim),
         ]);
         out.push(row);
     }

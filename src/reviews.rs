@@ -123,7 +123,7 @@ pub fn open_to_table(rows: &[ReviewRow], ascii: bool, show_branch: bool) -> Tabl
             status::fg(status::review_style(r.state).1),
         );
         let pr = if r.is_draft {
-            Cell::pr(r.number, r.url.clone(), &dim)
+            Cell::pr(r.number, r.url.clone(), dim)
         } else {
             Cell::pr(r.number, r.url.clone(), status::fg(BLUE))
         };
@@ -136,11 +136,11 @@ pub fn open_to_table(rows: &[ReviewRow], ascii: bool, show_branch: bool) -> Tabl
             Cell::plain(r.title.clone()),
         ];
         if show_branch {
-            row.push(Cell::styled(r.branch.clone(), &dim));
+            row.push(Cell::styled(r.branch.clone(), dim));
         }
         row.extend([
-            Cell::styled(render::truncate(&r.author, AUTHOR_WIDTH, ascii), &dim),
-            Cell::styled(timefmt::age_of(r.updated_at.as_deref()), &dim),
+            Cell::styled(render::truncate(&r.author, AUTHOR_WIDTH, ascii), dim),
+            Cell::styled(timefmt::age_of(r.updated_at.as_deref()), dim),
         ]);
         out.push(row);
     }
@@ -200,11 +200,11 @@ pub fn merged_to_table(rows: &[ReviewedMergedRow], ascii: bool, show_branch: boo
             Cell::plain(r.title.clone()),
         ];
         if show_branch {
-            row.push(Cell::styled(r.branch.clone(), &dim));
+            row.push(Cell::styled(r.branch.clone(), dim));
         }
         row.extend([
-            Cell::styled(render::truncate(&r.author, AUTHOR_WIDTH, ascii), &dim),
-            Cell::styled(timefmt::age_of(r.merged_at.as_deref()), &dim),
+            Cell::styled(render::truncate(&r.author, AUTHOR_WIDTH, ascii), dim),
+            Cell::styled(timefmt::age_of(r.merged_at.as_deref()), dim),
         ]);
         out.push(row);
     }

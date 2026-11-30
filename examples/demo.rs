@@ -368,7 +368,7 @@ fn mouse_frame(sections: &prowl::Sections, mut ui: Ui, changes: &Changes) {
     );
     let link = (0..frame.height())
         .flat_map(|y| (0..frame.width()).map(move |x| Position::new(x, y)))
-        .find(|position| frame.cell(*position).unwrap().style.link.is_some())
+        .find(|position| frame.cell(*position).unwrap().link().is_some())
         .expect("the demo has a visible PR link");
     for (label, event) in [
         (

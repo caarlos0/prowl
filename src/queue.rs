@@ -66,7 +66,7 @@ pub fn to_table(rows: &[QueueRow], ascii: bool, show_branch: bool) -> Table {
     for r in rows {
         let (meta, pr, author_style, title) = if r.mine {
             let hi = status::fg(YELLOW).bold();
-            (hi.clone(), hi.clone(), hi, Style::new().bold())
+            (hi, hi, hi, Style::new().bold())
         } else {
             (
                 Style::new().faint(),
@@ -84,17 +84,17 @@ pub fn to_table(rows: &[QueueRow], ascii: bool, show_branch: bool) -> Table {
         };
         let mut row = vec![
             Cell::plain(" "),
-            Cell::styled(r.position.to_string(), &meta),
-            Cell::pr(r.number, r.url.clone(), &pr),
-            Cell::styled(r.title.clone(), &title),
+            Cell::styled(r.position.to_string(), meta),
+            Cell::pr(r.number, r.url.clone(), pr),
+            Cell::styled(r.title.clone(), title),
         ];
         if show_branch {
-            row.push(Cell::styled(r.branch.clone(), &branch_style));
+            row.push(Cell::styled(r.branch.clone(), branch_style));
         }
         row.extend([
-            Cell::styled(author, &author_style),
-            Cell::styled(wait, &meta),
-            Cell::styled(build, &meta),
+            Cell::styled(author, author_style),
+            Cell::styled(wait, meta),
+            Cell::styled(build, meta),
             render::lamp_cell(r.checks.fail, Lamp::Fail),
             render::lamp_cell(r.checks.running, Lamp::Running),
             render::lamp_cell(r.checks.pass, Lamp::Pass),
