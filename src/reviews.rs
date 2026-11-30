@@ -117,11 +117,8 @@ pub fn open_to_table(rows: &[ReviewRow], ascii: bool, show_branch: bool) -> Tabl
     let dim = Style::new().faint();
     let mut table = Table::pr(["", "", "PR", "TITLE"], show_branch, &["AUTHOR", "UPDATED"]);
     for r in rows {
-        let glyph = status::review_glyph(r.state, ascii);
-        let st = Cell::styled(
-            glyph.to_string(),
-            status::fg(status::review_style(r.state).1),
-        );
+        let mark = status::review_mark(r.state, ascii);
+        let st = Cell::styled(mark.glyph.to_string(), mark.style);
         let pr = if r.is_draft {
             Cell::pr(r.number, r.url.clone(), dim)
         } else {

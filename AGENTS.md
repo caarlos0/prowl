@@ -185,16 +185,15 @@ watch event loop); everything else is testable modules:
 - `status.rs` — **the** palette: `Approval` (RequiredApproved/Approved/Pending)
   with `approval_of` (`reviewDecision: APPROVED` means all required reviews are
   approved; otherwise any `latestOpinionatedReviews` approval means Approved),
-  `approval_style`/`approval_glyph`/`approval_ascii`/`approval_meaning` and
-  `APPROVAL_ORDER`; the conflict marker — `conflicts_of` (true when `mergeable`
+  `approval_mark` (a `Mark`: glyph or ASCII letter, color style, and legend
+  meaning) and `APPROVAL_ORDER`; the conflict marker — `conflicts_of` (true when `mergeable`
   or `mergeStateStatus` reports a conflict; every other reason a merge waits has
   its own column), `conflict_marker` and `CONFLICT_MEANING`; the check semaphore — `Lamp` (Fail/Running/Pass),
   `lamp_color`, `Checks` (fail/running/pass counts) and the state→lamp maps
   `check_run_lamp` / `status_context_lamp`; `Status` + `derive_status`, which is
   now only the bell's coarse change key (nothing renders it); and the
   Reviews-view `ReviewState` (Awaiting/ReReview/Updated/Reviewed) with
-  `review_style`/`review_glyph`/`review_ascii`/`review_meaning` and
-  `REVIEW_ORDER`. Colors are `uncurses::color::Color` constants and `fg(Color)`
+  `review_mark` and `REVIEW_ORDER`. Colors are `uncurses::color::Color` constants and `fg(Color)`
   builds the foreground `Style`.
 - `render.rs` — the surface painters: `paint_table`/`paint_header`/`paint_dim`/
   `paint_footer`/`paint_tabs`/`paint_search_prompt`/`paint_help` write onto any

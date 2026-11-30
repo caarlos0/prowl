@@ -106,10 +106,8 @@ pub fn to_table(rows: &[PrRow], ascii: bool, highlight: &HashSet<i64>, show_bran
     );
     for r in rows {
         let mark = render::change_marker(highlight.contains(&r.number), ascii);
-        let approval = Cell::styled(
-            status::approval_glyph(r.approval, ascii).to_string(),
-            status::fg(status::approval_style(r.approval).1),
-        );
+        let approval = status::approval_mark(r.approval, ascii);
+        let approval = Cell::styled(approval.glyph.to_string(), approval.style);
         // A conflicting PR marks its own title, in red, instead of spending a
         // column that every other row would leave blank.
         let title = if r.conflicts {

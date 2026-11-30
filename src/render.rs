@@ -837,9 +837,9 @@ pub fn paint_help(s: &mut impl TextSurface, view: View, ascii: bool, top: u16) -
     match view {
         View::Mine => {
             for a in status::APPROVAL_ORDER {
-                let glyph = status::approval_glyph(a, ascii).to_string();
-                let color = status::fg(status::approval_style(a).1);
-                legend_row(s, &glyph, color, status::approval_meaning(a), &dim, y);
+                let mark = status::approval_mark(a, ascii);
+                let glyph = mark.glyph.to_string();
+                legend_row(s, &glyph, mark.style, mark.meaning, &dim, y);
                 y += 1;
             }
             let marker = status::conflict_marker(ascii).to_string();
@@ -855,9 +855,9 @@ pub fn paint_help(s: &mut impl TextSurface, view: View, ascii: bool, top: u16) -
         }
         View::Reviews => {
             for r in status::REVIEW_ORDER {
-                let glyph = status::review_glyph(r, ascii).to_string();
-                let color = status::fg(status::review_style(r).1);
-                legend_row(s, &glyph, color, status::review_meaning(r), &dim, y);
+                let mark = status::review_mark(r, ascii);
+                let glyph = mark.glyph.to_string();
+                legend_row(s, &glyph, mark.style, mark.meaning, &dim, y);
                 y += 1;
             }
         }
@@ -1036,7 +1036,7 @@ mod tests {
     fn padding_uses_display_width_for_glyphs() {
         // The check glyph is one display column but several bytes; the
         // following column must still line up by display width.
-        let glyph = status::approval_style(status::Approval::Approved).0;
+        let glyph = status::approval_mark(status::Approval::Approved, false).glyph;
         let table = Table {
             header: vec!["ST", "PR"],
             rows: vec![
