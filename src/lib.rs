@@ -2072,6 +2072,7 @@ fn start_program(
         // `init` no longer probes the terminal, so ask: the reply is what lets
         // the renderer bracket each frame in synchronized output.
         let capabilities = Probe::default().query_capabilities(&mut program, &[])?;
+        program.apply_capabilities(&Probe::default(), &capabilities)?;
         program.hide_cursor()?;
         Ok(capabilities)
     })();
@@ -3054,7 +3055,10 @@ impl<'a> App<'a> {
     fn stop(self) -> Result<()> {
         let result = self.program.finish();
         if self.resume_warning {
-            eprintln!("prowl: warning: program resume unavailable");
+            let _ = writeln!(
+                std::io::stderr(),
+                "prowl: warning: program resume unavailable"
+            );
         }
         Ok(result?)
     }

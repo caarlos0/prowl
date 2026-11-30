@@ -26,6 +26,7 @@ fn lifecycle() {
         ("mouse", 2, 0),
         ("resume", 2, 0),
         ("capabilities", 1, 0),
+        ("apple-color", 1, 0),
         ("signal", 1, 0),
         ("error", 1, 0),
         ("invalid", 1, 1),
@@ -106,6 +107,13 @@ fn child_output(case: &str) -> String {
         _ => {
             command.env("OSC7577_TOKEN", TOKEN);
         }
+    }
+    if case == "apple-color" {
+        command
+            .env("TERM_PROGRAM", "Apple_Terminal")
+            .env("TERM_PROGRAM_VERSION", "470")
+            .env("TERM", "xterm")
+            .env_remove("COLORTERM");
     }
     let mut child = command.spawn().unwrap();
     drop(command);
@@ -190,12 +198,30 @@ fn run_child(case: &str) {
             .unwrap();
             assert!(app.program.screen().synchronized_output());
         }
+        "apple-color" => assert_eq!(app.program.screen().color_profile(), Profile::TrueColor),
         "signal" => {
             TERMINATION_REQUESTED.store(true, Ordering::Release);
             app.run().unwrap();
         }
+        "error" => {
+            app.enter_alt().unwrap();
+            // SAFETY: duplicate stdout so the test can restore it after forcing a write error.
+            let saved = unsafe { libc::dup(libc::STDOUT_FILENO) };
+            assert!(saved >= 0);
+            // SAFETY: stdout is restored before the test harness writes again.
+            assert_eq!(unsafe { libc::close(libc::STDOUT_FILENO) }, 0);
+            let result = app.handle_event(&Event::KeyPress("?".parse::<Key>().unwrap()));
+            // SAFETY: saved is an open duplicate of stdout; restore and release it.
+            assert_eq!(
+                unsafe { libc::dup2(saved, libc::STDOUT_FILENO) },
+                libc::STDOUT_FILENO
+            );
+            // SAFETY: saved is owned by this test and no longer needed.
+            assert_eq!(unsafe { libc::close(saved) }, 0);
+            assert!(result.is_err());
+        }
         "invalid" | "oversize" => invalid_report(&mut app, case, &repo),
-        "error" | "bad-token" | "bad-token-utf8" | "no-token" => {}
+        "bad-token" | "bad-token-utf8" | "no-token" => {}
         _ => panic!("unknown case: {case}"),
     }
     app.stop().unwrap();

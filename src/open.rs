@@ -5,6 +5,8 @@
 
 use std::process::{Command, Stdio};
 
+const TOKEN_ENV: &str = "OSC7577_TOKEN";
+
 /// The platform opener command and any fixed leading args it takes before the
 /// URL: macOS `open`, Windows `rundll32`, everything else `xdg-open`.
 fn opener() -> (&'static str, &'static [&'static str]) {
@@ -40,7 +42,7 @@ fn command(url: &str) -> std::io::Result<Command> {
     command
         .args(args)
         .arg(url)
-        .env_remove(uncurses::ansi::program_resume::TOKEN_ENV)
+        .env_remove(TOKEN_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -57,9 +59,7 @@ mod tests {
             command("https://example.com")
                 .unwrap()
                 .get_envs()
-                .any(|(key, value)| {
-                    key == uncurses::ansi::program_resume::TOKEN_ENV && value.is_none()
-                })
+                .any(|(key, value)| { key == TOKEN_ENV && value.is_none() })
         );
     }
 

@@ -67,7 +67,7 @@ impl Resume {
                 argv.push(value);
             }
         }
-        argv.extend(["--repo".into(), format!("{}/{}", repo.owner, repo.name)]);
+        argv.push(format!("--repo={}/{}", repo.owner, repo.name));
         let view_index = argv.len() + 1;
         argv.extend(["--view".into(), String::new()]);
         if end_options {
@@ -136,7 +136,10 @@ mod tests {
             let parsed = Cli::try_parse_from(&argv).unwrap();
             assert_eq!(parsed.repo.as_deref(), Some("owner/project"), "{argv:?}");
             assert_eq!(parsed.view, View::Reviews, "{argv:?}");
-            assert_eq!(argv.iter().filter(|arg| *arg == "--repo").count(), 1);
+            assert_eq!(
+                argv.iter().filter(|arg| arg.starts_with("--repo=")).count(),
+                1
+            );
             assert_eq!(argv.iter().filter(|arg| *arg == "--view").count(), 1);
             if args.contains(&"--no-bell") {
                 assert!(parsed.no_bell);
@@ -146,6 +149,22 @@ mod tests {
                 assert_eq!(parsed.only.unwrap().len(), 2);
             }
         }
+    }
+
+    #[test]
+    fn repo_starting_with_a_hyphen_round_trips() {
+        let original = Cli::try_parse_from(["prowl", "--repo=-owner/project"]).unwrap();
+        let repo = Repo::parse(original.repo.as_deref().unwrap()).unwrap();
+        let resume = Resume::from_parts(
+            "/usr/bin/prowl".into(),
+            "/work".into(),
+            ["--repo=-owner/project".into()],
+            &repo,
+        )
+        .unwrap();
+        let mut argv = resume.argv.clone();
+        argv[resume.view_index] = "mine".into();
+        assert_eq!(Cli::try_parse_from(argv).unwrap().repo, original.repo);
     }
 
     #[cfg(unix)]
