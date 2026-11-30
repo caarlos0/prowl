@@ -70,6 +70,9 @@ use uncurses::terminal::{Stdin, Stdout, Terminal};
 use uncurses::text::{Encode, TextSurface};
 
 const INPUT_POLL_INTERVAL: Duration = Duration::from_millis(60);
+/// How long teardown waits for unread probe replies, so they do not reach the
+/// shell as typed input.
+const PROBE_DRAIN: Duration = Duration::from_millis(300);
 static TERMINATION_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 fn termination_requested() -> bool {
@@ -1908,23 +1911,63 @@ fn render_once(
     }
 }
 
+/// The terminal capability probe. Its replies arrive as ordinary input
+/// events; the record is applied once, when the batch's final Primary DA reply
+/// completes it.
+struct Probing {
+    probe: Probe,
+    caps: Capabilities,
+    pending: bool,
+}
+
+impl Probing {
+    fn start(program: &mut Program<Stdin, Stdout>) -> std::io::Result<Self> {
+        let probe = Probe::default();
+        let caps = probe.query_capabilities(program, &[])?;
+        Ok(Self {
+            probe,
+            caps,
+            pending: true,
+        })
+    }
+
+    /// Record `event`. Returns true when it completes the batch and the record
+    /// was applied, so the caller can repaint text measured with the old width
+    /// policy.
+    fn record(
+        &mut self,
+        program: &mut Program<Stdin, Stdout>,
+        event: &Event,
+    ) -> std::io::Result<bool> {
+        if !self.caps.record(event) {
+            return Ok(false);
+        }
+        self.pending = false;
+        program.apply_capabilities(&self.probe, &self.caps)?;
+        Ok(true)
+    }
+
+    /// Read the outstanding replies for up to [`PROBE_DRAIN`] before teardown.
+    fn drain(&mut self, program: &mut Program<Stdin, Stdout>) -> std::io::Result<()> {
+        let deadline = Instant::now() + PROBE_DRAIN;
+        while self.pending
+            && let Some(timeout) = deadline.checked_duration_since(Instant::now())
+            && program.poll_event(Some(timeout))?
+        {
+            while let Some(event) = program.try_read_event()? {
+                self.record(program, &event)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Start an interactive program and restore it if any setup step fails after
 /// entering raw mode.
-fn start_program(
-    terminal: Terminal<Stdin, Stdout>,
-) -> Result<(Program<Stdin, Stdout>, Capabilities)> {
+fn start_program(terminal: Terminal<Stdin, Stdout>) -> Result<Program<Stdin, Stdout>> {
     let mut program = Program::new(terminal)?;
-    let setup = (|| -> std::io::Result<Capabilities> {
-        program.init()?;
-        // `init` no longer probes the terminal, so ask: the reply is what lets
-        // the renderer bracket each frame in synchronized output.
-        let capabilities = Probe::default().query_capabilities(&mut program, &[])?;
-        program.apply_capabilities(&Probe::default(), &capabilities)?;
-        program.hide_cursor()?;
-        Ok(capabilities)
-    })();
-    match setup {
-        Ok(capabilities) => Ok((program, capabilities)),
+    match program.init().and_then(|()| program.hide_cursor()) {
+        Ok(()) => Ok(program),
         Err(error) => {
             let _ = program.finish();
             Err(error.into())
@@ -1932,19 +1975,8 @@ fn start_program(
     }
 }
 
-fn record_capability(
-    program: &mut Program<Stdin, Stdout>,
-    caps: &mut Capabilities,
-    event: &Event,
-) -> Result<()> {
-    caps.record(event);
-    program.apply_capabilities(&Probe::default(), caps)?;
-    Ok(())
-}
-
 fn run_once_session(
     program: &mut Program<Stdin, Stdout>,
-    capabilities: &mut Capabilities,
     cli: &Cli,
     client: &Client,
     repo: &Repo,
@@ -1989,10 +2021,7 @@ fn run_once_session(
         }
         if program.poll_event(Some(INPUT_POLL_INTERVAL))? {
             let mut aborted = false;
-            // Reading observes the event, so capability replies (synchronized
-            // output) are tracked as they pass through.
             while let Some(ev) = program.try_read_event()? {
-                record_capability(program, capabilities, &ev)?;
                 if let Action::Quit = classify(&ev) {
                     aborted = true;
                 }
@@ -2042,8 +2071,8 @@ fn run_once_interactive(
     client: &Client,
     repo: &Repo,
 ) -> Result<()> {
-    let (mut program, mut capabilities) = start_program(terminal)?;
-    let result = run_once_session(&mut program, &mut capabilities, cli, client, repo);
+    let mut program = start_program(terminal)?;
+    let result = run_once_session(&mut program, cli, client, repo);
     // Always finish, but preserve a session error if teardown also failed.
     let finish = program.finish();
     let sections = result?;
@@ -2670,7 +2699,7 @@ pub fn run() -> Result<()> {
 /// always calls `stop`, so the terminal is restored on every path.
 struct App<'a> {
     program: Program<Stdin, Stdout>,
-    capabilities: Capabilities,
+    probing: Probing,
     cli: &'a Cli,
     client: &'a Client,
     repo: &'a Repo,
@@ -2722,12 +2751,21 @@ impl<'a> App<'a> {
         client: &'a Client,
         repo: &'a Repo,
     ) -> Result<Self> {
-        let (program, capabilities) = start_program(terminal)?;
+        let mut program = start_program(terminal)?;
+        // Only the watch probes: its full-screen frames use synchronized output
+        // and the terminal's width policy. Inline `--once` output needs neither.
+        let probing = match Probing::start(&mut program) {
+            Ok(probing) => probing,
+            Err(error) => {
+                let _ = program.finish();
+                return Err(error.into());
+            }
+        };
 
         let mut app = App {
             eta: timefmt::eta(cli.interval.dur),
             program,
-            capabilities,
+            probing,
             cli,
             client,
             repo,
@@ -2899,7 +2937,8 @@ impl<'a> App<'a> {
     /// Tear the terminal back down. The consuming `Program::finish` is the
     /// idiomatic teardown: it exits the alternate screen, shows the cursor, and
     /// leaves raw mode.
-    fn stop(self) -> Result<()> {
+    fn stop(mut self) -> Result<()> {
+        let drained = self.probing.drain(&mut self.program);
         let result = self.program.finish();
         if self.resume_warning {
             let _ = writeln!(
@@ -2907,7 +2946,8 @@ impl<'a> App<'a> {
                 "prowl: warning: program resume unavailable"
             );
         }
-        Ok(result?)
+        result?;
+        Ok(drained?)
     }
 
     /// Fetch on a detached background thread while the main thread keeps polling
@@ -3042,7 +3082,11 @@ impl<'a> App<'a> {
     /// implies. While the search prompt is open every keystroke is text, so it is
     /// routed to [`Self::handle_search_event`] instead.
     fn handle_event(&mut self, ev: &Event) -> Result<Flow> {
-        record_capability(&mut self.program, &mut self.capabilities, ev)?;
+        if self.probing.record(&mut self.program, ev)? {
+            // The adopted width policy can change how the frame measures text.
+            self.repaint_last()?;
+            return Ok(Flow::Continue);
+        }
         if matches!(ev, Event::KittyKeyboardEnhancements(_)) {
             self.program
                 .set_kitty_keyboard(Some(KittyKeyboardFlags::DISAMBIGUATE_ESCAPE_CODES))?;

@@ -60,6 +60,12 @@ fn lifecycle() {
         if matches!(case, "tab" | "mouse") {
             assert!(output.contains("cmV2aWV3cw=="), "{case}: {output:?}");
         }
+        // Only the watch probes the terminal; its batch ends with Primary DA.
+        assert_eq!(
+            output.contains("\x1b[c"),
+            case != "once",
+            "{case}: {output:?}"
+        );
     }
 }
 
@@ -196,9 +202,19 @@ fn run_child(case: &str) {
                 setting: ModeSetting::Reset,
             })
             .unwrap();
+            // The record applies once the batch's final Primary DA reply arrives.
+            assert!(!app.program.screen().synchronized_output());
+            app.handle_event(&Event::PrimaryDeviceAttributes(vec![Some(62)]))
+                .unwrap();
             assert!(app.program.screen().synchronized_output());
         }
-        "apple-color" => assert_eq!(app.program.screen().color_profile(), Profile::TrueColor),
+        "apple-color" => {
+            // Terminal.app skips the mode queries but answers Primary DA, which
+            // completes the batch and applies the version-based upgrade.
+            app.handle_event(&Event::PrimaryDeviceAttributes(vec![Some(1), Some(2)]))
+                .unwrap();
+            assert_eq!(app.program.screen().color_profile(), Profile::TrueColor);
+        }
         "signal" => {
             TERMINATION_REQUESTED.store(true, Ordering::Release);
             app.run().unwrap();
