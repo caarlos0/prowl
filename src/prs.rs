@@ -99,7 +99,11 @@ pub fn without_drafts(mut rows: Vec<PrRow>) -> Vec<PrRow> {
 
 pub fn to_table(rows: &[PrRow], ascii: bool, highlight: &HashSet<i64>, show_branch: bool) -> Table {
     let dim = Style::new().faint();
-    let mut out = Vec::with_capacity(rows.len());
+    let mut table = Table::pr(
+        ["", "", "PR", "TITLE"],
+        show_branch,
+        &["THREADS", "FAIL", "RUN", "PASS"],
+    );
     for r in rows {
         let mark = render::change_marker(highlight.contains(&r.number), ascii);
         let approval = Cell::styled(
@@ -129,24 +133,18 @@ pub fn to_table(rows: &[PrRow], ascii: bool, highlight: &HashSet<i64>, show_bran
             )
         };
 
-        let mut row = vec![mark, approval, pr, title];
-        if show_branch {
-            row.push(Cell::styled(r.branch.clone(), dim));
-        }
-        row.extend([
-            threads,
-            render::lamp_cell(r.checks.fail, Lamp::Fail),
-            render::lamp_cell(r.checks.running, Lamp::Running),
-            render::lamp_cell(r.checks.pass, Lamp::Pass),
-        ]);
-        out.push(row);
+        table.push(
+            [mark, approval, pr, title],
+            &r.branch,
+            [
+                threads,
+                render::lamp_cell(r.checks.fail, Lamp::Fail),
+                render::lamp_cell(r.checks.running, Lamp::Running),
+                render::lamp_cell(r.checks.pass, Lamp::Pass),
+            ],
+        );
     }
-    let mut header = vec!["", "", "PR", "TITLE"];
-    if show_branch {
-        header.push("BRANCH");
-    }
-    header.extend(["THREADS", "FAIL", "RUN", "PASS"]);
-    Table { header, rows: out }
+    table
 }
 
 #[cfg(test)]

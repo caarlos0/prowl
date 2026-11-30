@@ -58,7 +58,7 @@ pub fn to_table(
     show_branch: bool,
 ) -> Table {
     let dim = Style::new().faint();
-    let mut out = Vec::with_capacity(rows.len());
+    let mut table = Table::pr(["", "", "PR", "TITLE"], show_branch, &["RELEASE", "MERGED"]);
     for r in rows {
         // An unknown release lookup must not look like a confirmed unshipped PR.
         let release = match &r.release {
@@ -66,30 +66,24 @@ pub fn to_table(
             None if r.release_unknown => Cell::styled("?".to_string(), dim),
             None => Cell::styled("\u{2014}".to_string(), dim),
         };
-        let mut row = vec![
-            render::change_marker(highlight.contains(&r.number), ascii),
-            // A blank glyph cell: every row here is merged, so there is no
-            // approval to report, but the PR column has to start where the
-            // open-PRs table starts.
-            Cell::plain(" "),
-            Cell::pr(r.number, r.url.clone(), status::fg(BLUE)),
-            Cell::plain(r.title.clone()),
-        ];
-        if show_branch {
-            row.push(Cell::styled(r.branch.clone(), dim));
-        }
-        row.extend([
-            release,
-            Cell::styled(timefmt::age_of(r.merged_at.as_deref()), dim),
-        ]);
-        out.push(row);
+        table.push(
+            [
+                render::change_marker(highlight.contains(&r.number), ascii),
+                // A blank glyph cell: every row here is merged, so there is no
+                // approval to report, but the PR column has to start where the
+                // open-PRs table starts.
+                Cell::plain(" "),
+                Cell::pr(r.number, r.url.clone(), status::fg(BLUE)),
+                Cell::plain(r.title.clone()),
+            ],
+            &r.branch,
+            [
+                release,
+                Cell::styled(timefmt::age_of(r.merged_at.as_deref()), dim),
+            ],
+        );
     }
-    let mut header = vec!["", "", "PR", "TITLE"];
-    if show_branch {
-        header.push("BRANCH");
-    }
-    header.extend(["RELEASE", "MERGED"]);
-    Table { header, rows: out }
+    table
 }
 
 #[cfg(test)]

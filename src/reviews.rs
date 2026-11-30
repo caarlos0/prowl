@@ -115,7 +115,7 @@ pub fn without_drafts(mut rows: Vec<ReviewRow>) -> Vec<ReviewRow> {
 
 pub fn open_to_table(rows: &[ReviewRow], ascii: bool, show_branch: bool) -> Table {
     let dim = Style::new().faint();
-    let mut out = Vec::with_capacity(rows.len());
+    let mut table = Table::pr(["", "", "PR", "TITLE"], show_branch, &["AUTHOR", "UPDATED"]);
     for r in rows {
         let glyph = status::review_glyph(r.state, ascii);
         let st = Cell::styled(
@@ -127,29 +127,23 @@ pub fn open_to_table(rows: &[ReviewRow], ascii: bool, show_branch: bool) -> Tabl
         } else {
             Cell::pr(r.number, r.url.clone(), status::fg(BLUE))
         };
-        let mut row = vec![
-            // A leading (always-blank) margin column keeps the two reviews
-            // tables aligned with each other and the rest of the dashboard.
-            Cell::plain(" "),
-            st,
-            pr,
-            Cell::plain(r.title.clone()),
-        ];
-        if show_branch {
-            row.push(Cell::styled(r.branch.clone(), dim));
-        }
-        row.extend([
-            Cell::styled(render::truncate(&r.author, AUTHOR_WIDTH, ascii), dim),
-            Cell::styled(timefmt::age_of(r.updated_at.as_deref()), dim),
-        ]);
-        out.push(row);
+        table.push(
+            [
+                // A leading (always-blank) margin column keeps the two reviews
+                // tables aligned with each other and the rest of the dashboard.
+                Cell::plain(" "),
+                st,
+                pr,
+                Cell::plain(r.title.clone()),
+            ],
+            &r.branch,
+            [
+                Cell::styled(render::truncate(&r.author, AUTHOR_WIDTH, ascii), dim),
+                Cell::styled(timefmt::age_of(r.updated_at.as_deref()), dim),
+            ],
+        );
     }
-    let mut header = vec!["", "", "PR", "TITLE"];
-    if show_branch {
-        header.push("BRANCH");
-    }
-    header.extend(["AUTHOR", "UPDATED"]);
-    Table { header, rows: out }
+    table
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -188,32 +182,26 @@ pub fn build_merged_rows(nodes: Vec<MergedNode>, limit: usize) -> Vec<ReviewedMe
 
 pub fn merged_to_table(rows: &[ReviewedMergedRow], ascii: bool, show_branch: bool) -> Table {
     let dim = Style::new().faint();
-    let mut out = Vec::with_capacity(rows.len());
+    let mut table = Table::pr(["", "", "PR", "TITLE"], show_branch, &["AUTHOR", "MERGED"]);
     for r in rows {
-        let mut row = vec![
-            // Two blank margin columns keep this table aligned with the open
-            // reviews table (marker + state glyph); every row here is merged, so
-            // a per-row glyph would say nothing.
-            Cell::plain(" "),
-            Cell::plain(" "),
-            Cell::pr(r.number, r.url.clone(), status::fg(BLUE)),
-            Cell::plain(r.title.clone()),
-        ];
-        if show_branch {
-            row.push(Cell::styled(r.branch.clone(), dim));
-        }
-        row.extend([
-            Cell::styled(render::truncate(&r.author, AUTHOR_WIDTH, ascii), dim),
-            Cell::styled(timefmt::age_of(r.merged_at.as_deref()), dim),
-        ]);
-        out.push(row);
+        table.push(
+            [
+                // Two blank margin columns keep this table aligned with the open
+                // reviews table (marker + state glyph); every row here is merged, so
+                // a per-row glyph would say nothing.
+                Cell::plain(" "),
+                Cell::plain(" "),
+                Cell::pr(r.number, r.url.clone(), status::fg(BLUE)),
+                Cell::plain(r.title.clone()),
+            ],
+            &r.branch,
+            [
+                Cell::styled(render::truncate(&r.author, AUTHOR_WIDTH, ascii), dim),
+                Cell::styled(timefmt::age_of(r.merged_at.as_deref()), dim),
+            ],
+        );
     }
-    let mut header = vec!["", "", "PR", "TITLE"];
-    if show_branch {
-        header.push("BRANCH");
-    }
-    header.extend(["AUTHOR", "MERGED"]);
-    Table { header, rows: out }
+    table
 }
 
 #[cfg(test)]

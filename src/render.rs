@@ -105,6 +105,31 @@ pub struct Table {
 }
 
 impl Table {
+    /// A PR table: the `lead` columns, BRANCH when `show_branch` is set, then
+    /// the `tail` columns.
+    pub fn pr(lead: [&'static str; 4], show_branch: bool, tail: &[&'static str]) -> Self {
+        let mut header = Vec::from(lead);
+        if show_branch {
+            header.push("BRANCH");
+        }
+        header.extend(tail);
+        Self {
+            header,
+            rows: Vec::new(),
+        }
+    }
+
+    /// Add a row in the [`Table::pr`] layout: the `lead` cells, the dim
+    /// `branch` when the table shows BRANCH, then the `tail` cells.
+    pub fn push(&mut self, lead: [Cell; 4], branch: &str, tail: impl IntoIterator<Item = Cell>) {
+        let mut row = Vec::from(lead);
+        if self.column("BRANCH").is_some() {
+            row.push(Cell::styled(branch, Style::new().faint()));
+        }
+        row.extend(tail);
+        self.rows.push(row);
+    }
+
     fn column(&self, name: &str) -> Option<usize> {
         self.header.iter().position(|header| *header == name)
     }

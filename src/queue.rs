@@ -61,8 +61,13 @@ pub fn build_rows(nodes: Vec<QueueEntryNode>, me: &str) -> Vec<QueueRow> {
 }
 
 pub fn to_table(rows: &[QueueRow], ascii: bool, show_branch: bool) -> Table {
-    let branch_style = Style::new().faint();
-    let mut out = Vec::with_capacity(rows.len());
+    // A leading (always-blank) marker column keeps the queue aligned with
+    // the Open PRs and Merged PRs tables, which lead with the change marker.
+    let mut table = Table::pr(
+        ["", "#", "PR", "TITLE"],
+        show_branch,
+        &["AUTHOR", "WAIT", "BUILD", "FAIL", "RUN", "PASS"],
+    );
     for r in rows {
         let (meta, pr, author_style, title) = if r.mine {
             let hi = status::fg(YELLOW).bold();
@@ -82,36 +87,25 @@ pub fn to_table(rows: &[QueueRow], ascii: bool, show_branch: bool) -> Table {
             Some(ts) => timefmt::age_of(Some(ts)),
             None => "\u{2014}".to_string(),
         };
-        let mut row = vec![
-            Cell::plain(" "),
-            Cell::styled(r.position.to_string(), meta),
-            Cell::pr(r.number, r.url.clone(), pr),
-            Cell::styled(r.title.clone(), title),
-        ];
-        if show_branch {
-            row.push(Cell::styled(r.branch.clone(), branch_style));
-        }
-        row.extend([
-            Cell::styled(author, author_style),
-            Cell::styled(wait, meta),
-            Cell::styled(build, meta),
-            render::lamp_cell(r.checks.fail, Lamp::Fail),
-            render::lamp_cell(r.checks.running, Lamp::Running),
-            render::lamp_cell(r.checks.pass, Lamp::Pass),
-        ]);
-        out.push(row);
+        table.push(
+            [
+                Cell::plain(" "),
+                Cell::styled(r.position.to_string(), meta),
+                Cell::pr(r.number, r.url.clone(), pr),
+                Cell::styled(r.title.clone(), title),
+            ],
+            &r.branch,
+            [
+                Cell::styled(author, author_style),
+                Cell::styled(wait, meta),
+                Cell::styled(build, meta),
+                render::lamp_cell(r.checks.fail, Lamp::Fail),
+                render::lamp_cell(r.checks.running, Lamp::Running),
+                render::lamp_cell(r.checks.pass, Lamp::Pass),
+            ],
+        );
     }
-    let mut header = vec!["", "#", "PR", "TITLE"];
-    if show_branch {
-        header.push("BRANCH");
-    }
-    header.extend(["AUTHOR", "WAIT", "BUILD", "FAIL", "RUN", "PASS"]);
-    Table {
-        // A leading (always-blank) marker column keeps the queue aligned with
-        // the Open PRs and Merged PRs tables, which lead with the change marker.
-        header,
-        rows: out,
-    }
+    table
 }
 
 #[cfg(test)]
