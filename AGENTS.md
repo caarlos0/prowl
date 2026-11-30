@@ -136,7 +136,9 @@ watch event loop); everything else is testable modules:
   the same response/error/cooldown path, logging each dispatch past the gate
   (`METHOD /path?query`) and the `If-None-Match` value.
 - `auth.rs` — device-flow login + token storage (keyring/file).
-- `model.rs` — serde structs + `fetch_*` for the queries; query strings. Covers
+- `model.rs` — serde structs + `fetch_*` for the queries; query strings, built
+  with `concat!` from shared selection macros (`repository_selection!`,
+  `mine_search!`, `review_searches!`, and the `rev`/`merged` fragments). Covers
   the Mine query paths plus `REVIEWS_QUERY`, which combines capped `requested:`
   and `reviewed:` open-review searches (which do not overlap, and return
   `issueCount`) with the reviewed-and-merged search. The Mine merged search
