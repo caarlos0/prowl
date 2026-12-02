@@ -3614,6 +3614,15 @@ mod tests {
         );
         assert_eq!(classify_search(&enter), SearchAction::Enter);
         assert_eq!(classify_search(&shift_enter), SearchAction::Enter);
+        let keypad_enter = Event::KeyPress("kpenter".parse::<Key>().unwrap());
+        let shifted_keypad_enter = Event::KeyPress("shift+kpenter".parse::<Key>().unwrap());
+        assert!(matches!(classify(&keypad_enter), Action::Open));
+        assert!(matches!(
+            classify(&shifted_keypad_enter),
+            Action::OpenSection
+        ));
+        assert_eq!(classify_search(&keypad_enter), SearchAction::Enter);
+        assert_eq!(classify_search(&shifted_keypad_enter), SearchAction::Enter);
         for modifiers in [
             KeyModifiers::CTRL,
             KeyModifiers::ALT,
