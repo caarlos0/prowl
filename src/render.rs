@@ -557,10 +557,33 @@ pub fn paint_footer(
     ascii: bool,
     y: u16,
 ) -> u16 {
-    let refresh = if refreshing {
-        "refreshing".to_string()
+    let state = if refreshing {
+        RefreshState::Refreshing
     } else {
-        format!("refresh (every {interval})")
+        RefreshState::Normal
+    };
+    paint_footer_state(s, interval, state, more, ascii, y)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RefreshState {
+    Normal,
+    Paused,
+    Refreshing,
+}
+
+pub(crate) fn paint_footer_state(
+    s: &mut impl TextSurface,
+    interval: &str,
+    state: RefreshState,
+    more: bool,
+    ascii: bool,
+    y: u16,
+) -> u16 {
+    let refresh = match state {
+        RefreshState::Refreshing => "refreshing".to_string(),
+        RefreshState::Paused => "force".to_string(),
+        RefreshState::Normal => format!("refresh (every {interval})"),
     };
     let mut hints = vec![
         ("^R", refresh),
@@ -603,14 +626,14 @@ pub fn paint_footer(
         if more {
             hints[0].1 = "more".to_string();
         }
-        if !refreshing {
+        if state == RefreshState::Normal {
             hints[usize::from(more)].1 = "refresh".to_string();
         }
     }
     if width(&hints) > available && more {
         hints[0].1.clear();
     }
-    if width(&hints) > available && !refreshing {
+    if width(&hints) > available && state == RefreshState::Normal {
         hints[usize::from(more)].1.clear();
     }
 
@@ -638,7 +661,7 @@ pub fn paint_footer(
             x = s.set_str((x, y), " - ", dim).x;
         }
         // `Ctrl-R` is inert while a fetch is in flight, so its glyph fades to dim.
-        let key_style = if *key_glyph == "^R" && refreshing {
+        let key_style = if *key_glyph == "^R" && state == RefreshState::Refreshing {
             &dim
         } else {
             &key
@@ -1145,6 +1168,24 @@ mod tests {
             paint_footer(&mut canvas, "5m", true, true, true, 0);
             let text = canvas.display_with(Profile::Disabled).to_string();
             assert!(text.contains("^R refreshing"), "width={width}: {text:?}");
+        }
+    }
+
+    #[test]
+    fn paused_footer_keeps_force_hint_at_narrow_widths() {
+        for width in 24..80 {
+            let paused = encode(width, 1, Profile::Disabled, |b| {
+                paint_footer_state(b, "5m", RefreshState::Paused, true, true, 0);
+            });
+            assert!(paused.contains("^R force"), "width={width}: {paused:?}");
+            assert!(!paused.contains("every"), "width={width}: {paused:?}");
+            let fetching = encode(width, 1, Profile::Disabled, |b| {
+                paint_footer_state(b, "5m", RefreshState::Refreshing, true, true, 0);
+            });
+            assert!(
+                fetching.contains("^R refreshing"),
+                "width={width}: {fetching:?}"
+            );
         }
     }
 

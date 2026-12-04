@@ -98,7 +98,8 @@ watch event loop); everything else is testable modules:
   `--required` for required-only CI counts, `--link-format` for copied links
   (default `{url}`; supports `{title}` and `{url}`),
   `--bell=true/false` (default true, with `--no-bell` retained as an alias),
-  duration parser (`s/m/h/d/w`), and the `AFTER_HELP` block documenting config
+  duration parser (`s/m/h/d/w`), `--max-quota-usage` (0 disables, otherwise
+  1–100 percent), and the `AFTER_HELP` block documenting config
   syntax and the interactive watch-mode keys. `Cli::load` parses CLI arguments
   first so help, version, and usage errors never read config, then applies saved
   defaults and parses again.
@@ -130,8 +131,12 @@ watch event loop); everything else is testable modules:
   `If-None-Match` for matching GETs; a `304` reuses the cached body. It does not
   reduce HTTP request count, is isolated between clients/tokens, and does not
   apply to GraphQL.
-  HTTP status, headers, and GraphQL errors identify limits; a successful last
-  response with zero remaining quota still returns its data. The test-only
+  Clones also share session-only core and GraphQL quota observations from
+  response headers, including error and 304 responses. Valid samples replace
+  older ones and expire at reset; missing headers retain unexpired samples.
+  No quota probes are sent. HTTP status, headers, and GraphQL errors identify
+  limits; a successful last response with zero remaining quota still returns its
+  data. The test-only
   `github::fake` supplies in-memory responses and a controlled clock through
   the same response/error/cooldown path, logging each dispatch past the gate
   (`METHOD /path?query`) and the `If-None-Match` value.
@@ -227,7 +232,8 @@ watch event loop); everything else is testable modules:
   speak for themselves and are not repeated; first in the scrolling watch body,
   but above the search prompt and footer in one-shot output) live here too, plus `render_table`
   (paint one table to a string, for tests) and `paint_dim`/`paint_dim_at`, the
-  dim one-liners — the trailing status line flush left, an empty section's
+  dim one-liners — the trailing status line flush left, including the watch-only
+  quota pause line, an empty section's
   placeholder indented by `ROW_INDENT` so it lines up with the rows it stands in
   for.
   It also owns the watch frame's geometry: `compose(screen, body, bottom, rows,
@@ -556,13 +562,22 @@ still performs all teardown through `finish`.
   one-shot output with `--view` and toggled live with `Tab`. While watching,
   `lib.rs::Schedule` fetches the active view on every refresh and the inactive
   view on every second refresh (`Schedule::INACTIVE_EVERY`), so after a
-  successful fetch its data is at most two intervals old. A view with a failed
+  successful fetch its data is at most two intervals old unless quota pauses
+  automatic refresh. A view with a failed
   section is not marked fetched, so the next refresh retries it and its age
   stays that of its last successful fetch; a partial-data warning still counts
   as fetched. A failed shipment scan (REST) does not count: the Mine view's age
   follows its GraphQL sections, and shipments keep their own age note. The
   first refresh, including after a cached start, and every
-  `Ctrl-R` refresh fetch both views. A refresh that skips a view keeps that
+  `Ctrl-R` refresh fetch both views. The opt-in `max-quota-usage` policy pauses
+  whole scheduled watch refreshes while observed core or GraphQL usage exceeds
+  the threshold. A paused tick does not advance the schedule or replace data.
+  Startup and Ctrl-R bypass this soft limit but not hard cooldowns. Automatic
+  refresh resumes at the next interval after reset, or after a forced refresh
+  reports lower usage. The pinned status shows exact usage and reset values;
+  the footer says `^R force` while paused and `^R refreshing` during a fetch.
+  One-shot output and login are unaffected. A refresh that skips a view keeps
+  that
   view's sections, section errors, and warnings
   (`FetchOutcome::merge`), so Tab switches instantly from `last_good` with no
   request; the next refresh fetches the newly active view. When the shown view

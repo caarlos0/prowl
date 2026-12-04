@@ -117,6 +117,36 @@ fn help_version_and_cli_errors_do_not_read_config() {
 }
 
 #[test]
+fn quota_config_validation_and_zero_override() {
+    let dir = ConfigDir::new();
+    let path = dir.write("prowl/config", "max-quota-usage 101\nmax-quota-usage 50\n");
+    let output = dir
+        .command()
+        .args(["--max-quota-usage", "0"])
+        .output()
+        .unwrap();
+    let error = failure(&output, 1);
+    assert!(
+        error.contains(&format!("{}:1", path.display())) && error.contains("0..=100"),
+        "{error}"
+    );
+    dir.write("prowl/config", "max-quota-usage 50\n");
+    let output = dir
+        .command()
+        .args(["--max-quota-usage", "0"])
+        .output()
+        .unwrap();
+    let error = failure(&output, 1);
+    assert!(error.contains("invalid repo `invalid-repo`"), "{error}");
+    let output = dir
+        .command()
+        .args(["--max-quota-usage", "-1"])
+        .output()
+        .unwrap();
+    assert!(failure(&output, 2).contains("0..=100"));
+}
+
+#[test]
 fn unreadable_or_non_utf8_config_is_not_silently_ignored() {
     let dir = ConfigDir::new();
     let path = dir.0.join("prowl/config");
