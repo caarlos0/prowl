@@ -190,6 +190,14 @@ impl Resource {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Quota {
+    pub(crate) name: &'static str,
+    pub(crate) used: u64,
+    pub(crate) limit: u64,
+    pub(crate) reset: DateTime<Utc>,
+}
+
 /// A local refusal because `resource` is cooling down. `Client::me` downcasts
 /// it to tell a core limit from the others.
 #[derive(Debug)]
@@ -235,6 +243,7 @@ pub struct Client {
     agent: ureq::Agent,
     token: String,
     cooldowns: Arc<Mutex<HashMap<Resource, DateTime<Utc>>>>,
+    quotas: Arc<Mutex<HashMap<Resource, Quota>>>,
     get_cache: Arc<Mutex<GetCache>>,
     #[cfg(test)]
     fake: Option<fake::Fake>,
@@ -252,6 +261,7 @@ impl Client {
             agent,
             token,
             cooldowns: Arc::default(),
+            quotas: Arc::default(),
             get_cache: Arc::default(),
             #[cfg(test)]
             fake: None,
@@ -414,6 +424,76 @@ impl Client {
         Ok(())
     }
 
+    fn observe_quota(&self, request_resource: Resource, headers: &HeaderMap) -> Result<()> {
+        let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
+        let resource = match headers.get("x-ratelimit-resource") {
+            Some(value) if value == "core" => Resource::Core,
+            Some(value) if value == "graphql" => Resource::Graphql,
+            None => request_resource,
+            Some(_) => return Ok(()),
+        };
+        let name = match resource {
+            Resource::Core => "core",
+            Resource::Graphql => "graphql",
+            Resource::Secondary => return Ok(()),
+        };
+        let Some(limit) = header("x-ratelimit-limit")
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|limit| *limit > 0)
+        else {
+            return Ok(());
+        };
+        let used = header("x-ratelimit-used")
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|used| *used <= limit)
+            .or_else(|| {
+                header("x-ratelimit-remaining")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|remaining| *remaining <= limit)
+                    .map(|remaining| limit - remaining)
+            });
+        let reset = header("x-ratelimit-reset")
+            .and_then(|s| s.parse().ok())
+            .and_then(|seconds| DateTime::from_timestamp(seconds, 0))
+            .filter(|reset| *reset > self.now());
+        if let (Some(used), Some(reset)) = (used, reset) {
+            self.quotas
+                .lock()
+                .map_err(|err| anyhow!("GitHub quota state unavailable: {err}"))?
+                .insert(
+                    resource,
+                    Quota {
+                        name,
+                        used,
+                        limit,
+                        reset,
+                    },
+                );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exceeded_quotas(&self, threshold: u8) -> Result<Vec<Quota>> {
+        if threshold == 0 {
+            return Ok(Vec::new());
+        }
+        let now = self.now();
+        let quotas = self
+            .quotas
+            .lock()
+            .map_err(|err| anyhow!("GitHub quota state unavailable: {err}"))?;
+        Ok([Resource::Core, Resource::Graphql]
+            .into_iter()
+            .filter_map(|resource| quotas.get(&resource))
+            .filter(|quota| {
+                quota.reset > now
+                    && u128::from(quota.used) * 100
+                        > u128::from(quota.limit) * u128::from(threshold)
+            })
+            .cloned()
+            .collect())
+    }
+
     fn observe_limit(
         &self,
         resource: Resource,
@@ -475,6 +555,7 @@ impl Client {
         };
         self.check_cooldown(resource)?;
         let mut resp = self.send(path, body, if_none_match)?;
+        self.observe_quota(resource, resp.headers())?;
         let status = resp.status();
         if status.is_client_error() || status.is_server_error() {
             if matches!(status.as_u16(), 403 | 429) {
@@ -773,6 +854,173 @@ mod tests {
 
     fn graphql(client: &Client) -> Result<serde_json::Value> {
         client.graphql("query { viewer { login } }", serde_json::json!({}))
+    }
+
+    #[test]
+    fn quota_observations_are_shared_separate_and_expire() {
+        let (client, fake) = client();
+        let clone = client.clone();
+        fake.set_response(
+            REST,
+            200,
+            &[
+                ("x-ratelimit-limit", "5000"),
+                ("x-ratelimit-used", "2500"),
+                ("x-ratelimit-reset", RESET),
+            ],
+            USER,
+        );
+        clone.me().unwrap();
+        assert_eq!(client.exceeded_quotas(50).unwrap(), []);
+        fake.set_response(
+            GRAPHQL,
+            200,
+            &[
+                ("x-ratelimit-limit", "100"),
+                ("x-ratelimit-used", "51"),
+                ("x-ratelimit-reset", "1700000060"),
+            ],
+            DATA,
+        );
+        graphql(&client).unwrap();
+        fake.set_response(
+            REST,
+            200,
+            &[
+                ("x-ratelimit-limit", "5000"),
+                ("x-ratelimit-used", "2501"),
+                ("x-ratelimit-reset", RESET),
+            ],
+            USER,
+        );
+        clone.me().unwrap();
+        let quotas = client.exceeded_quotas(50).unwrap();
+        assert_eq!(
+            quotas.iter().map(|q| (q.name, q.used)).collect::<Vec<_>>(),
+            [("core", 2501), ("graphql", 51)]
+        );
+        assert_eq!(client.exceeded_quotas(0).unwrap(), []);
+        fake.set_now(DateTime::from_timestamp(NOW + 60, 0).unwrap());
+        assert_eq!(clone.exceeded_quotas(50).unwrap()[0].name, "core");
+        fake.set_now(DateTime::from_timestamp(NOW + 120, 0).unwrap());
+        assert_eq!(clone.exceeded_quotas(50).unwrap(), []);
+    }
+
+    #[test]
+    fn quota_invalid_headers_preserve_last_sample_and_fallback_works() {
+        let (client, fake) = client();
+        fake.set_response(
+            REST,
+            200,
+            &[
+                ("x-ratelimit-limit", "100"),
+                ("x-ratelimit-used", "broken"),
+                ("x-ratelimit-remaining", "49"),
+                ("x-ratelimit-reset", RESET),
+            ],
+            USER,
+        );
+        client.me().unwrap();
+        assert_eq!(client.exceeded_quotas(50).unwrap()[0].used, 51);
+        let mut malformed = HeaderMap::new();
+        malformed.insert(
+            "x-ratelimit-resource",
+            ureq::http::HeaderValue::from_bytes(&[0xff]).unwrap(),
+        );
+        malformed.insert("x-ratelimit-limit", "100".parse().unwrap());
+        malformed.insert("x-ratelimit-used", "1".parse().unwrap());
+        malformed.insert("x-ratelimit-reset", RESET.parse().unwrap());
+        client.observe_quota(Resource::Core, &malformed).unwrap();
+        assert_eq!(client.exceeded_quotas(50).unwrap()[0].used, 51);
+        for headers in [
+            vec![],
+            vec![
+                ("x-ratelimit-limit", "0"),
+                ("x-ratelimit-used", "0"),
+                ("x-ratelimit-reset", RESET),
+            ],
+            vec![
+                ("x-ratelimit-limit", "100"),
+                ("x-ratelimit-used", "101"),
+                ("x-ratelimit-remaining", "101"),
+                ("x-ratelimit-reset", RESET),
+            ],
+            vec![
+                ("x-ratelimit-limit", "100"),
+                ("x-ratelimit-used", "1"),
+                ("x-ratelimit-reset", "bad"),
+            ],
+            vec![
+                ("x-ratelimit-limit", "100"),
+                ("x-ratelimit-used", "1"),
+                ("x-ratelimit-reset", "1700000000"),
+            ],
+            vec![
+                ("x-ratelimit-limit", "100"),
+                ("x-ratelimit-used", "1"),
+                ("x-ratelimit-reset", RESET),
+                ("x-ratelimit-resource", "search"),
+            ],
+        ] {
+            fake.set_response(REST, 200, &headers, USER);
+            client.me().unwrap();
+            assert_eq!(
+                client.exceeded_quotas(50).unwrap()[0].used,
+                51,
+                "{headers:?}"
+            );
+        }
+        fake.set_response(REST, 500, &[], "error");
+        assert!(client.me().is_err());
+        assert_eq!(client.exceeded_quotas(50).unwrap()[0].used, 51);
+        fake.set_response(
+            REST,
+            403,
+            &[
+                ("x-ratelimit-limit", "100"),
+                ("x-ratelimit-used", "49"),
+                ("x-ratelimit-reset", RESET),
+            ],
+            "error",
+        );
+        assert!(client.me().is_err());
+        assert_eq!(client.exceeded_quotas(50).unwrap(), []);
+    }
+
+    #[test]
+    fn quota_tracks_304_and_large_values_without_overflow() {
+        let (client, fake) = client();
+        fake.set_response(
+            REST,
+            200,
+            &[
+                ("etag", "v1"),
+                ("x-ratelimit-limit", "18446744073709551615"),
+                ("x-ratelimit-used", "9223372036854775808"),
+                ("x-ratelimit-reset", RESET),
+            ],
+            USER,
+        );
+        client.me().unwrap();
+        assert_eq!(
+            client.exceeded_quotas(50).unwrap()[0].used,
+            9_223_372_036_854_775_808
+        );
+        fake.set_response(REST, 304, &[], "");
+        client.me().unwrap();
+        assert_eq!(client.exceeded_quotas(50).unwrap().len(), 1);
+        fake.set_response(
+            REST,
+            304,
+            &[
+                ("x-ratelimit-limit", "100"),
+                ("x-ratelimit-used", "50"),
+                ("x-ratelimit-reset", RESET),
+            ],
+            "",
+        );
+        client.me().unwrap();
+        assert_eq!(client.exceeded_quotas(50).unwrap(), []);
     }
 
     #[test]

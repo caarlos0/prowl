@@ -84,6 +84,29 @@ mod tests {
     }
 
     #[test]
+    fn quota_config_precedence_and_invalid_overwritten_value() {
+        assert_eq!(
+            parse("max-quota-usage 1\nmax-quota-usage 50", &["prowl"]).max_quota_usage,
+            50
+        );
+        assert_eq!(
+            parse("max-quota-usage 50", &["prowl", "--max-quota-usage", "0"]).max_quota_usage,
+            0
+        );
+        let error = apply(
+            Cli::command(),
+            Path::new("config"),
+            "max-quota-usage 101\nmax-quota-usage 50",
+        )
+        .unwrap_err();
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("config:1") && text.contains("0..=100"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn values_use_cli_types_and_preserve_spaces() {
         let cli = parse(
             "# preferences\r\n\

@@ -167,6 +167,32 @@ mod tests {
         assert_eq!(Cli::try_parse_from(argv).unwrap().repo, original.repo);
     }
 
+    #[test]
+    fn quota_argument_survives_normalization_without_baking_defaults() {
+        let repo = Repo::parse("owner/project").unwrap();
+        for args in [
+            vec!["--max-quota-usage", "50"],
+            vec!["--max-quota-usage=50"],
+            vec![],
+        ] {
+            let resume = Resume::from_parts(
+                "prowl".into(),
+                "/work".into(),
+                args.iter().map(OsString::from),
+                &repo,
+            )
+            .unwrap();
+            let mut argv = resume.argv.clone();
+            argv[resume.view_index] = "mine".into();
+            let cli = Cli::try_parse_from(&argv).unwrap();
+            assert_eq!(cli.max_quota_usage, if args.is_empty() { 0 } else { 50 });
+            assert_eq!(
+                argv.iter().any(|arg| arg.starts_with("--max-quota-usage")),
+                !args.is_empty()
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn rejects_non_utf8_arguments() {

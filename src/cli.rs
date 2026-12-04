@@ -50,6 +50,10 @@ pub struct Cli {
     #[arg(long, default_value = "5m", value_name = "DUR", value_parser = parse_interval)]
     pub interval: Dur,
 
+    /// Pause automatic watch refreshes above this quota usage (0 disables).
+    #[arg(long, default_value = "0", value_name = "PERCENT", value_parser = parse_quota_usage, allow_hyphen_values = true)]
+    pub max_quota_usage: u8,
+
     /// Render once and exit (no watch loop, no bell).
     #[arg(long)]
     pub once: bool,
@@ -245,6 +249,16 @@ fn parse_interval(s: &str) -> Result<Dur, String> {
     Ok(dur)
 }
 
+fn parse_quota_usage(s: &str) -> Result<u8, String> {
+    if !s.is_empty()
+        && s.bytes().all(|byte| byte.is_ascii_digit())
+        && let Ok(value @ 0..=100) = s.parse::<u8>()
+    {
+        return Ok(value);
+    }
+    Err("quota usage must be an integer in 0..=100".to_string())
+}
+
 /// Parse a compact duration such as `30s`, `10m`, `2h`, `7d`, or `2w`.
 /// A bare number is interpreted as seconds.
 pub fn parse_duration(s: &str) -> Result<Duration> {
@@ -277,6 +291,19 @@ pub fn parse_duration(s: &str) -> Result<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_usage_accepts_only_percent_integers() {
+        assert_eq!(Cli::try_parse_from(["prowl"]).unwrap().max_quota_usage, 0);
+        for value in ["0", "1", "50", "100"] {
+            let cli = Cli::try_parse_from(["prowl", "--max-quota-usage", value]).unwrap();
+            assert_eq!(cli.max_quota_usage.to_string(), value);
+        }
+        for value in ["-1", "+1", "101", "50.0", "50%", "abc", ""] {
+            let error = Cli::try_parse_from(["prowl", "--max-quota-usage", value]).unwrap_err();
+            assert!(error.to_string().contains("0..=100"), "{value}: {error}");
+        }
+    }
 
     #[test]
     fn parses_units() {

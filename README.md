@@ -156,8 +156,16 @@ copy Markdown links. `{title}` is the PR title, release tag, or `upcoming`, and
 `{url}` is the link.
 
 The active view refreshes on every interval and the other view on every second
-one. A dim `updated 6m ago` line shows when the view you see is older than the
-other.
+one, unless automatic refresh is paused. A dim `updated 6m ago` line shows when
+the view you see is older than the other.
+
+Set `--max-quota-usage 50` to pause automatic watch refreshes when the most
+recent GitHub core or GraphQL quota usage is strictly above 50%. The first
+fetch and `Ctrl-R` still run; `Ctrl-R` does not bypass GitHub rate limits.
+Automatic refresh resumes on the first interval after all exceeded quotas reset,
+or when a forced refresh reports lower usage. This is a soft limit: a fetch can
+cross it, and missing quota headers do not stop refreshes. One-shot output and
+login are unaffected. `0` disables the limit.
 
 ## Configuration
 
@@ -173,6 +181,7 @@ value.
 ```text
 # refresh every 30 seconds, without the bell
 interval 30s
+max-quota-usage 50
 bell false
 branch true
 sort-open created
@@ -194,6 +203,7 @@ Run `prowl --help` for the full list.
 | --- | --- |
 | `--repo <OWNER/NAME>` | Repository to watch. Detected from the current directory by default. |
 | `--interval <DUR>` | Refresh interval, such as `30s`, `10m`, `2h`. Default `5m`. |
+| `--max-quota-usage <PERCENT>` | Pause automatic watch refresh above this primary quota usage (0–100; default `0`, disabled). |
 | `--once` | Render once and exit. |
 | `--view <mine\|reviews>` | View to show first. |
 | `--only <SECTIONS>` | Comma-separated sections: `queue`, `mine`, `merged`, `shipments`. |

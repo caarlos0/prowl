@@ -482,6 +482,10 @@ impl Schedule {
     const INACTIVE_EVERY: u64 = 2;
     const SHIPMENTS_EVERY: u64 = 2;
 
+    fn admit(&mut self, active: View, manual: bool, paused: bool, shipments: bool) -> Option<Due> {
+        (self.refresh == 0 || manual || !paused).then(|| self.next(active, manual, shipments))
+    }
+
     fn last(&self, view: View) -> Option<Fetched> {
         match view {
             View::Mine => self.mine,
@@ -1518,6 +1522,7 @@ fn paint_bottom(
     ui: &Ui,
     status: &str,
     footer: Option<(&str, bool)>,
+    refresh_state: render::RefreshState,
     ascii: bool,
     show_help: bool,
     visible: Visibility,
@@ -1552,11 +1557,11 @@ fn paint_bottom(
         }
         painted = true;
     }
-    if let Some((interval, refreshing)) = footer {
+    if let Some((interval, _)) = footer {
         if painted {
             y += 1;
         }
-        y = render::paint_footer(s, interval, refreshing, more, ascii, y);
+        y = render::paint_footer_state(s, interval, refresh_state, more, ascii, y);
     }
     (y, caret)
 }
@@ -1599,6 +1604,11 @@ fn paint_dashboard(
         ui,
         messages.status,
         footer,
+        if footer.is_some_and(|(_, refreshing)| refreshing) {
+            render::RefreshState::Refreshing
+        } else {
+            render::RefreshState::Normal
+        },
         ascii,
         ui.show_help,
         visible,
@@ -1709,7 +1719,17 @@ pub fn paint_watch_frame(
     footer: Option<(&str, bool)>,
     ascii: bool,
 ) -> Option<Position> {
-    paint_watch_frame_with_warnings(screen, sections, ui, changes, &[], status, footer, ascii)
+    paint_watch_frame_with_warnings(
+        screen,
+        sections,
+        ui,
+        changes,
+        &[],
+        status,
+        footer,
+        false,
+        ascii,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1721,6 +1741,7 @@ fn paint_watch_frame_with_warnings(
     warnings: &[FetchScope],
     status: &str,
     footer: Option<(&str, bool)>,
+    paused: bool,
     ascii: bool,
 ) -> Option<Position> {
     let bounds = screen.bounds();
@@ -1735,6 +1756,13 @@ fn paint_watch_frame_with_warnings(
         ui,
         status,
         footer,
+        if footer.is_some_and(|(_, refreshing)| refreshing) {
+            render::RefreshState::Refreshing
+        } else if paused {
+            render::RefreshState::Paused
+        } else {
+            render::RefreshState::Normal
+        },
         ascii,
         false,
         visible,
@@ -1776,6 +1804,7 @@ fn render_dashboard(
     warnings: &[FetchScope],
     status: &str,
     footer: Option<(&str, bool)>,
+    paused: bool,
     ascii: bool,
     pinned: bool,
 ) -> Result<Option<Position>> {
@@ -1787,7 +1816,7 @@ fn render_dashboard(
         // repaint — the flicker this replaced).
         screen.clear();
         paint_watch_frame_with_warnings(
-            screen, sections, ui, changes, warnings, status, footer, ascii,
+            screen, sections, ui, changes, warnings, status, footer, paused, ascii,
         )
     } else {
         let w = screen.width().max(1);
@@ -2083,6 +2112,7 @@ fn run_once_session(
                 &warnings,
                 &status,
                 None,
+                false,
                 ascii,
                 false,
             )?;
@@ -2729,6 +2759,28 @@ pub fn run() -> Result<()> {
     result
 }
 
+fn quota_pause_status(quotas: &[github::Quota], threshold: u8) -> Option<String> {
+    if quotas.is_empty() {
+        return None;
+    }
+    let resources = quotas
+        .iter()
+        .map(|quota| {
+            format!(
+                "{} {}/{} used (>{threshold}%), resets {}",
+                quota.name,
+                quota.used,
+                quota.limit,
+                quota.reset.format("%Y-%m-%dT%H:%M:%SZ")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(format!(
+        "auto-refresh paused: {resources}\n^R forces refresh"
+    ))
+}
+
 /// The interactive watch, following the uncurses example `App` pattern: it owns
 /// the `Screen` and all dashboard state. `start` brings the terminal up, `run`
 /// drives the refresh + event loop (returning `Ok(())` when a quit key is
@@ -2759,6 +2811,7 @@ struct App<'a> {
     fetch_issues: Vec<FetchIssue>,
     /// Which views each refresh fetches, and when each was last fetched.
     schedule: Schedule,
+    paused_quotas: Vec<github::Quota>,
     /// Whether a fetch is in flight, so the footer can say `^R refreshing`.
     refreshing: bool,
     /// Which baselines arm the bell. Changes in a baseline that no refresh
@@ -2825,6 +2878,7 @@ impl<'a> App<'a> {
             last_status: String::new(),
             fetch_issues: Vec::new(),
             schedule: Schedule::default(),
+            paused_quotas: Vec::new(),
             refreshing: false,
             armed: Armed::default(),
             in_alt: false,
@@ -2934,6 +2988,7 @@ impl<'a> App<'a> {
             &warnings,
             &status,
             Some((self.eta.as_str(), self.refreshing)),
+            !self.paused_quotas.is_empty(),
             ascii,
             // Pinning lays the frame out for a screen of a known height, which
             // is only true once we own the alternate screen.
@@ -2961,7 +3016,18 @@ impl<'a> App<'a> {
             if termination_requested() {
                 return Ok(());
             }
-            if let Flow::Quit = self.fetch_responsive(manual)? {
+            if self.update_quota()? {
+                self.repaint_last()?;
+            }
+            let due = self.schedule.admit(
+                self.ui.view,
+                manual,
+                !self.paused_quotas.is_empty(),
+                self.cli.show_shipments() || self.cli.show_merged(),
+            );
+            if let Some(due) = due
+                && let Flow::Quit = self.fetch_responsive(due)?
+            {
                 return Ok(());
             }
             match self.wait_interval()? {
@@ -2969,6 +3035,13 @@ impl<'a> App<'a> {
                 flow => manual = matches!(flow, Flow::Refresh),
             }
         }
+    }
+
+    fn update_quota(&mut self) -> Result<bool> {
+        let quotas = self.client.exceeded_quotas(self.cli.max_quota_usage)?;
+        let changed = self.paused_quotas != quotas;
+        self.paused_quotas = quotas;
+        Ok(changed)
     }
 
     /// Tear the terminal back down. The consuming `Program::finish` is the
@@ -2994,27 +3067,24 @@ impl<'a> App<'a> {
     /// `me` and the default branch (when shipments need it) are resolved here
     /// too (once), so even the first round-trip never freezes input. `Ctrl-R`
     /// is ignored — a fetch is already in flight.
-    fn fetch_responsive(&mut self, manual: bool) -> Result<Flow> {
+    fn fetch_responsive(&mut self, due: Due) -> Result<Flow> {
         // The footer says `^R refreshing` (with `^R` dimmed) for the duration.
         self.refreshing = true;
         self.repaint_last()?;
-        let flow = self.fetch_loop(manual);
+        let flow = self.fetch_loop(due);
         self.refreshing = false;
         flow
     }
 
     /// The fetch + input-poll loop itself; [`Self::fetch_responsive`] wraps it to
     /// keep the `refreshing` footer state balanced on every exit path.
-    fn fetch_loop(&mut self, manual: bool) -> Result<Flow> {
+    fn fetch_loop(&mut self, due: Due) -> Result<Flow> {
         let (cli, client, repo) = (self.cli.clone(), self.client.clone(), self.repo.clone());
         let mut me = self.me.clone();
         let mut default_branch = self.default_branch.clone();
         let mut unapplied_releases = self.unapplied_releases.clone();
         let mut required_context_memo = self.required_context_memo.clone();
         let resolve = me.is_empty();
-        let shipments_enabled = cli.show_shipments() || cli.show_merged();
-        let due = self.schedule.next(self.ui.view, manual, shipments_enabled);
-
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let fetched = (|| {
@@ -3061,6 +3131,7 @@ impl<'a> App<'a> {
                     // Cleared before painting, so the result frame already shows
                     // the plain `^R refresh` hint again.
                     self.refreshing = false;
+                    self.update_quota()?;
                     self.schedule.record(
                         due,
                         &outcome.issues,
@@ -3073,6 +3144,7 @@ impl<'a> App<'a> {
                 }
                 Ok(Err(e)) => {
                     self.refreshing = false;
+                    self.update_quota()?;
                     self.show_error(e)?;
                     return Ok(Flow::Continue);
                 }
@@ -3454,6 +3526,10 @@ impl<'a> App<'a> {
                     .then(|| "warning: program resume unavailable".to_string()),
             )
             .chain((!self.last_status.is_empty()).then(|| self.last_status.clone()))
+            .chain(quota_pause_status(
+                &self.paused_quotas,
+                self.cli.max_quota_usage,
+            ))
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -3483,6 +3559,134 @@ mod tests {
     use std::collections::HashSet;
     use uncurses::buffer::Surface;
     use uncurses::text::Encode;
+
+    #[test]
+    fn quota_admission_preserves_schedule_and_manual_forces_both_views() {
+        let mut schedule = Schedule::default();
+        assert!(schedule.admit(View::Mine, false, true, true).is_some());
+        let count = schedule.refresh;
+        assert!(schedule.admit(View::Mine, false, true, true).is_none());
+        assert_eq!(schedule.refresh, count);
+        let due = schedule.admit(View::Mine, true, true, true).unwrap();
+        assert!(due.mine && due.reviews && due.shipments);
+        assert_eq!(schedule.refresh, count + 1);
+        assert!(schedule.admit(View::Mine, false, false, true).is_some());
+    }
+
+    #[test]
+    fn pause_status_keeps_both_resets_visible_at_80_columns() {
+        let reset = chrono::DateTime::from_timestamp(1_700_000_120, 0).unwrap();
+        let quotas = [
+            github::Quota {
+                name: "core",
+                used: 2501,
+                limit: 5000,
+                reset,
+            },
+            github::Quota {
+                name: "graphql",
+                used: 2501,
+                limit: 5000,
+                reset: reset + chrono::TimeDelta::minutes(1),
+            },
+        ];
+        let status = quota_pause_status(&quotas, 50).unwrap();
+        let ui = ui(View::Mine);
+        let mut canvas = TextBuffer::new(80, 12);
+        paint_watch_frame_with_warnings(
+            &mut canvas,
+            &Sections::EMPTY,
+            &ui,
+            &Changes::default(),
+            &[],
+            &status,
+            Some(("5m", false)),
+            true,
+            true,
+        );
+        let output = canvas.display_with(Profile::Disabled).to_string();
+        assert!(
+            output.contains("core 2501/5000 used (>50%), resets 2023-11-14T22:15:20Z"),
+            "{output}"
+        );
+        assert!(
+            output.contains("graphql 2501/5000 used (>50%), resets 2023-11-14T22:16:20Z"),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn quota_paused_tick_skips_dispatch_and_manual_retries_failed_identity() {
+        let (client, fake) = github::fake::client([]);
+        let now = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        fake.set_now(now);
+        fake.set_response(
+            "GET /user",
+            403,
+            &[
+                ("x-ratelimit-limit", "100"),
+                ("x-ratelimit-used", "51"),
+                ("x-ratelimit-reset", "1700000060"),
+            ],
+            "error",
+        );
+        let mut schedule = Schedule::default();
+        let paused = !client.exceeded_quotas(50).unwrap().is_empty();
+        assert!(schedule.admit(View::Mine, false, paused, true).is_some());
+        assert!(client.me().is_err());
+        let paused = !client.exceeded_quotas(50).unwrap().is_empty();
+        let count = schedule.refresh;
+        if schedule.admit(View::Mine, false, paused, true).is_some() {
+            client.me().unwrap();
+        }
+        assert_eq!(fake.requests(), ["GET /user"]);
+        assert_eq!(schedule.refresh, count);
+        fake.set_response(
+            "GET /user",
+            200,
+            &[
+                ("x-ratelimit-limit", "100"),
+                ("x-ratelimit-used", "50"),
+                ("x-ratelimit-reset", "1700000060"),
+            ],
+            r#"{"login":"me"}"#,
+        );
+        let due = schedule.admit(View::Mine, true, paused, true).unwrap();
+        assert!(due.mine && due.reviews && due.shipments);
+        assert_eq!(client.me().unwrap(), "me");
+        assert_eq!(client.exceeded_quotas(50).unwrap(), []);
+        assert!(schedule.admit(View::Mine, false, false, true).is_some());
+    }
+
+    #[test]
+    fn paused_frame_retains_error_search_and_force_footer() {
+        let sections = Sections::EMPTY;
+        let ui = Ui {
+            searching: true,
+            search: "test".into(),
+            ..ui(View::Mine)
+        };
+        let status = "error: offline\nauto-refresh paused: core 51/100 used (>50%), resets 2023-11-14T22:15:20Z; ^R forces refresh";
+        for height in [7, 12] {
+            let mut canvas = TextBuffer::new(120, height);
+            let caret = paint_watch_frame_with_warnings(
+                &mut canvas,
+                &sections,
+                &ui,
+                &Changes::default(),
+                &[],
+                status,
+                Some(("5m", false)),
+                true,
+                true,
+            );
+            let text = canvas.display_with(Profile::Disabled).to_string();
+            assert!(text.contains("error: offline"), "{text}");
+            assert!(text.contains("auto-refresh paused:"), "{text}");
+            assert!(text.contains("^R force"), "{text}");
+            assert!(caret.is_some(), "{text}");
+        }
+    }
 
     /// Paint a dashboard onto an offscreen buffer and read it back as plain text.
     fn body(sections: &Sections, ui: &Ui) -> String {
@@ -3713,6 +3917,7 @@ mod tests {
                     &ui,
                     status,
                     footer,
+                    render::RefreshState::Normal,
                     true,
                     ui.show_help,
                     Visibility::default(),
@@ -4462,6 +4667,7 @@ mod tests {
             assert_eq!(mouse_click(&mut ui, &sections, &frame, x, y), None);
             assert_eq!(ui.selected, selected);
         }
+
         for _ in 0..20 {
             ui.mouse_event(
                 &screen,
@@ -4474,6 +4680,69 @@ mod tests {
         }
         assert_eq!(ui.scroll, Some(0));
         assert_eq!(ui.selected, selected);
+    }
+
+    #[test]
+    fn paused_status_keeps_mouse_hit_testing_aligned() {
+        let sections = Sections {
+            merged: Some(vec![merged_row(2)]),
+            ..Sections::EMPTY
+        };
+        let mut ui = Ui {
+            search: "merged-2".into(),
+            searching: true,
+            ..ui(View::Mine)
+        };
+        let status = "error: offline\nauto-refresh paused: core 51/100 used (>50%), resets 2023-11-14T22:15:20Z; ^R forces refresh";
+        let mut filtered = None;
+        let shown = ui.shown(&sections, &mut filtered);
+        let mut screen = TextBuffer::new(120, 12);
+        let caret = paint_watch_frame_with_warnings(
+            &mut screen,
+            shown,
+            &ui,
+            &Changes::default(),
+            &[],
+            status,
+            Some(("5m", false)),
+            true,
+            true,
+        );
+        assert!(caret.is_some());
+        let position = link_position(&screen, "https://merged/2");
+        let click = |x, y| {
+            Event::MouseClick(uncurses::event::Mouse::new(
+                x,
+                y,
+                MouseButton::Left,
+                KeyModifiers::empty(),
+            ))
+        };
+        assert_eq!(
+            ui.mouse_event(
+                &screen,
+                &sections,
+                status,
+                Some(("5m", false)),
+                true,
+                &click(position.x, position.y)
+            )
+            .as_deref(),
+            Some("https://merged/2")
+        );
+        assert_eq!(ui.selected, Some(0));
+        assert_eq!(
+            ui.mouse_event(
+                &screen,
+                &sections,
+                status,
+                Some(("5m", false)),
+                true,
+                &click(0, 11)
+            ),
+            None
+        );
+        assert_eq!(ui.selected, Some(0));
     }
 
     #[test]
@@ -5767,6 +6036,7 @@ mod tests {
             &warnings,
             &outcome.status(),
             None,
+            false,
             true,
         );
         let watch = watch.display_with(Profile::Disabled).to_string();
