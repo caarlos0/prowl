@@ -8,6 +8,43 @@ use uncurses::event::{Key, Mouse};
 const TOKEN: &str = "test-resume-token-123456789";
 
 #[test]
+fn watch_queries_only_used_capabilities() {
+    let output = child_output("probe-queries");
+    for query in [
+        "\x1b[6n",
+        "\x1b[?u",
+        "\x1b[?2026$p",
+        "\x1b[?2027$p",
+        "\x1b[?2048$p",
+        "\x1bP+q524742\x1b\\",
+        "\x1bP+q5463\x1b\\",
+        "\x1b[c",
+    ] {
+        assert!(output.contains(query), "missing {query:?}: {output:?}");
+    }
+    for query in ["\x1b[>q", "\x1b[?4m"] {
+        assert!(!output.contains(query), "unexpected {query:?}: {output:?}");
+    }
+    // Bracketed paste prevents pasted shortcuts from acting as key presses.
+    assert!(output.contains("\x1b[?2004h"));
+}
+
+#[test]
+fn narrow_watch_skips_the_width_probe() {
+    let output = child_output("narrow-probe");
+    assert!(!output.contains("\x1b[6n"), "{output:?}");
+}
+
+#[test]
+fn watch_skips_color_queries_when_color_is_disabled() {
+    let output = child_output("no-color-probe");
+    for query in ["\x1bP+q524742\x1b\\", "\x1bP+q5463\x1b\\"] {
+        assert!(!output.contains(query), "unexpected {query:?}: {output:?}");
+    }
+    assert!(output.contains("\x1b[?2026$p"));
+}
+
+#[test]
 fn lifecycle() {
     if let Ok(case) = std::env::var("PROWL_RESUME_TEST") {
         run_child(&case);
@@ -84,7 +121,7 @@ fn child_output(case: &str) -> String {
     let mut slave = -1;
     let mut size = libc::winsize {
         ws_row: 24,
-        ws_col: 100,
+        ws_col: if case == "narrow-probe" { 2 } else { 100 },
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
@@ -131,6 +168,19 @@ fn child_output(case: &str) -> String {
             .env("TERM", "xterm")
             .env_remove("COLORTERM")
             .env_remove("NO_COLOR");
+    }
+    if matches!(case, "probe-queries" | "capabilities" | "no-color-probe") {
+        command
+            .env("TERM", "xterm-256color")
+            .env_remove("TERM_PROGRAM")
+            .env_remove("COLORTERM")
+            .env_remove("NO_COLOR")
+            .env_remove("CI")
+            .env_remove("WT_SESSION")
+            .env_remove("GOOGLE_CLOUD_SHELL");
+    }
+    if case == "no-color-probe" {
+        command.env("NO_COLOR", "1");
     }
     let mut child = command.spawn().unwrap();
     drop(command);
@@ -228,20 +278,7 @@ fn run_child(case: &str) {
             app.program.pause().unwrap();
             app.resume_after_suspend().unwrap();
         }
-        "capabilities" => {
-            use uncurses::ansi::mode::{Mode, ModeSetting};
-            assert!(!app.program.screen().synchronized_output());
-            app.handle_event(&Event::ModeReport {
-                mode: Mode::SYNCHRONIZED_OUTPUT,
-                setting: ModeSetting::Reset,
-            })
-            .unwrap();
-            // The record applies once the batch's final Primary DA reply arrives.
-            assert!(!app.program.screen().synchronized_output());
-            app.handle_event(&Event::PrimaryDeviceAttributes(vec![Some(62)]))
-                .unwrap();
-            assert!(app.program.screen().synchronized_output());
-        }
+        "capabilities" => assert_capabilities(&mut app),
         "drain-capabilities" => assert_drained(&mut app),
         "quit-before-resize" => quit_before_resize(&mut app),
         "resume-before-resize" => resume_before_resize(&mut app),
@@ -268,7 +305,8 @@ fn run_child(case: &str) {
             assert!(result.is_err());
         }
         "invalid" | "oversize" => invalid_report(&mut app, case, &repo),
-        "bad-token" | "bad-token-utf8" | "no-token" => {}
+        "bad-token" | "bad-token-utf8" | "no-token" | "probe-queries" | "narrow-probe"
+        | "no-color-probe" => {}
         _ => panic!("unknown case: {case}"),
     }
     app.stop().unwrap();
@@ -304,6 +342,64 @@ fn assert_apple_color(app: &mut App<'_>) {
     app.handle_event(&Event::PrimaryDeviceAttributes(vec![Some(1), Some(2)]))
         .unwrap();
     assert_eq!(app.program.screen().color_profile(), Profile::TrueColor);
+}
+
+fn assert_capabilities(app: &mut App<'_>) {
+    use uncurses::ansi::mode::{Mode, ModeSetting};
+    use uncurses::text::WidthMode;
+
+    assert!(!app.program.screen().synchronized_output());
+    assert!(!app.program.screen().eaw_wide());
+    assert_eq!(app.program.screen().width_mode(), WidthMode::Wc);
+    assert_eq!(app.program.screen().color_profile(), Profile::Ansi256);
+    for event in [
+        Event::CursorPosition {
+            position: Position::new(2, 0),
+            page: 0,
+        },
+        Event::ModeReport {
+            mode: Mode::SYNCHRONIZED_OUTPUT,
+            setting: ModeSetting::Reset,
+        },
+        Event::ModeReport {
+            mode: Mode::UNICODE_CORE,
+            setting: ModeSetting::Reset,
+        },
+        Event::Termcap {
+            recognized: true,
+            entries: vec![("RGB".into(), None)],
+        },
+    ] {
+        app.handle_event(&event).unwrap();
+    }
+    assert!(!app.program.screen().synchronized_output());
+    assert!(!app.program.screen().eaw_wide());
+    assert_eq!(app.program.screen().width_mode(), WidthMode::Wc);
+    assert_eq!(app.program.screen().color_profile(), Profile::Ansi256);
+    app.handle_event(&Event::KittyKeyboardEnhancements(
+        KittyKeyboardFlags::empty(),
+    ))
+    .unwrap();
+    assert_eq!(
+        app.program.state().kitty_keyboard(),
+        Some(KittyKeyboardFlags::DISAMBIGUATE_ESCAPE_CODES)
+    );
+    app.handle_event(&Event::PrimaryDeviceAttributes(vec![Some(62)]))
+        .unwrap();
+    assert!(app.program.screen().synchronized_output());
+    assert!(app.program.screen().eaw_wide());
+    assert_eq!(app.program.screen().width_mode(), WidthMode::Grapheme);
+    assert_eq!(app.program.screen().color_profile(), Profile::TrueColor);
+
+    app.handle_event(&Event::ModeReport {
+        mode: Mode::BACKARROW_KEY,
+        setting: ModeSetting::Set,
+    })
+    .unwrap();
+    assert_eq!(
+        app.probing.caps.mode(Mode::BACKARROW_KEY),
+        Some(ModeSetting::Set)
+    );
 }
 
 fn quit_before_resize(app: &mut App<'_>) {

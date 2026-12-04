@@ -1916,7 +1916,6 @@ fn render_once(
 /// events; the record is applied once, when the batch's final Primary DA reply
 /// completes it.
 struct Probing {
-    probe: Probe,
     caps: Capabilities,
     pending: bool,
     pending_resizes: usize,
@@ -1924,10 +1923,27 @@ struct Probing {
 
 impl Probing {
     fn start(program: &mut Program<Stdin, Stdout>) -> std::io::Result<Self> {
-        let probe = Probe::default();
-        let caps = probe.query_capabilities(program, &[])?;
+        let mut probe = Probe::new(program.env());
+        probe.eaw_width = program.screen().width() >= 3;
+        probe.terminal_name = false;
+        probe.modify_other_keys = false;
+        if matches!(
+            program.screen().color_profile(),
+            Profile::Disabled | Profile::Ascii
+        ) {
+            probe.termcap = Some(Vec::new());
+        }
+
+        let screen = program.screen_mut();
+        let caps = probe.query_capabilities(screen, true)?;
+        if probe.eaw_width {
+            if let Some(position) = screen.tracked_cursor() {
+                screen.set_tracked_cursor(Position::new(0, position.y));
+            }
+            screen.invalidate();
+        }
+        screen.flush()?;
         Ok(Self {
-            probe,
             caps,
             pending: true,
             pending_resizes: 0,
@@ -1938,7 +1954,8 @@ impl Probing {
         if matches!(event, Event::Resize(_)) {
             self.pending_resizes = self.pending_resizes.saturating_sub(1);
         }
-        let complete = self.caps.record(event);
+        self.caps.record(event);
+        let complete = self.pending && matches!(event, Event::PrimaryDeviceAttributes(_));
         if complete {
             self.pending = false;
         }
@@ -1962,7 +1979,7 @@ impl Probing {
         if !self.observe(event) {
             return Ok(false);
         }
-        program.apply_capabilities(&self.probe, &self.caps)?;
+        program.apply_defaults(&self.caps)?;
         self.expect_resize(program);
         Ok(true)
     }
