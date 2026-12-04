@@ -430,11 +430,17 @@ fully clears stale column positions; inline (the loading frame, before `in_alt`)
 the reported height is the *window's*, so the managed area keeps its own height
 and follows only the width. `Program::init` does not
 probe the terminal, so `App::start` (the watch only; interactive `--once` sends
-no queries) calls **`Probe::query_capabilities`** through `Probing`.
-`handle_event` passes every event to the record, and when the batch's final
-Primary DA reply completes it, applies it once with
-`Program::apply_capabilities` and repaints, since text measured before adoption
-keeps the old width policy. The DECRPM 2026 answer is what
+no queries) builds a `Probe` through `Probing`. It requests synchronized output,
+grapheme clustering, in-band resize, Kitty keyboard, and conditional RGB/Tc
+support, plus ambiguous width when the terminal is at least three columns wide.
+It skips RGB/Tc when color is disabled, and skips terminal-name and
+modifyOtherKeys queries, whose answers are unused.
+The screen writer is flushed after the queries, and the width probe updates its
+cursor tracking and invalidates the erased cells.
+`handle_event` passes every event to the record and detects the batch's final
+Primary DA reply. It then applies the record once with `Program::apply_defaults`
+and repaints, since text measured before adoption keeps the old width policy.
+The DECRPM 2026 answer is what
 enables **synchronized output**, so a frame that clears first (a resize) is
 presented atomically rather than seen half-drawn. The same query also adopts
 grapheme clustering, in-band resize, and the measured ambiguous width where the
@@ -449,6 +455,8 @@ In watch mode, a `KittyKeyboardEnhancements` reply makes `handle_event` enable
 that support it report `Shift+Enter` separately. `Program` reapplies those flags
 across screen switches and suspend/resume and clears them during teardown.
 Terminals without modified-Enter support retain ordinary Enter behavior. The
+default bracketed-paste mode remains enabled so pasted text cannot trigger
+normal-mode shortcuts; the UI ignores paste events. The
 loop uses `poll_event` with
 the interval as the timeout. Keys are classified into an `Action` (or, while the
 search prompt is open, a `SearchAction`) with `Key::matches`, which is
