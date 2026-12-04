@@ -3191,9 +3191,6 @@ impl<'a> App<'a> {
     /// implies. While the search prompt is open every keystroke is text, so it is
     /// routed to [`Self::handle_search_event`] instead.
     fn handle_event(&mut self, ev: &Event) -> Result<Flow> {
-        if self.update_quota()? {
-            self.repaint_last()?;
-        }
         if self.probing.record(&mut self.program, ev)? {
             // The adopted width policy can change how the frame measures text.
             self.repaint_last()?;
