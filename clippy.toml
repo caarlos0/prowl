@@ -1,0 +1,3 @@
+disallowed-methods = [
+    { path = "uncurses::color::Color::rgb", reason = "define palette colors only in src/status.rs" },
+]

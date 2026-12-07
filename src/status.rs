@@ -2,6 +2,8 @@
 //! the dashboard draws: PR approval, conflicts, the check-run semaphore, and
 //! review state. Catppuccin Mocha colors, Nerd Font glyphs, 24-bit truecolor.
 
+#![allow(clippy::disallowed_methods)]
+
 use uncurses::color::Color;
 use uncurses::style::Style;
 

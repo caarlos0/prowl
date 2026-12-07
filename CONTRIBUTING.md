@@ -71,5 +71,5 @@ answers 200 before touching the README.
 
 ## Keeping docs current
 
-If you change behavior, flags, queries, or architecture, update `README.md` and
-`AGENTS.md` in the same change.
+If you change user-visible behavior or flags, update `README.md` in the same
+change.
