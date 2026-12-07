@@ -132,6 +132,13 @@ mod tests {
         })
         .unwrap();
 
+        for &sort in <OpenSort as clap::ValueEnum>::value_variants() {
+            let loaded = parse(&encoded, false, sort).unwrap();
+            let mut expected = sections.prs.clone().unwrap();
+            prs::sort_rows(&mut expected, sort);
+            assert_eq!(loaded.sections.prs.as_deref(), Some(expected.as_slice()));
+        }
+
         let created = parse(&encoded, false, OpenSort::Created).unwrap();
         let rows = created.sections.prs.as_ref().unwrap();
         assert_eq!(
@@ -200,7 +207,7 @@ mod tests {
             sections: &Sections::EMPTY,
         })
         .unwrap();
-        for sort in [OpenSort::Updated, OpenSort::Created] {
+        for &sort in <OpenSort as clap::ValueEnum>::value_variants() {
             assert!(parse(&encoded, false, sort).is_none());
         }
     }
