@@ -44,6 +44,7 @@ pub(super) struct RefreshFacts {
     pub(super) reviews_ok: bool,
     pub(super) shipment_scan_ok: bool,
     pub(super) mine_data_updated: bool,
+    pub(super) reviews_data_updated: bool,
 }
 
 /// The watch refresh cadence. The active view is fetched on every refresh, the
@@ -55,8 +56,10 @@ pub(super) struct Schedule {
     mine_refreshes: u64,
     shipments_at_mine_refresh: Option<u64>,
     mine: Option<Fetched>,
+    mine_age: Option<Fetched>,
     mine_data: Option<Fetched>,
     reviews: Option<Fetched>,
+    reviews_age: Option<Fetched>,
     shipments: Option<Fetched>,
 }
 
@@ -88,6 +91,13 @@ impl Schedule {
         match view {
             View::Mine => self.mine,
             View::Reviews => self.reviews,
+        }
+    }
+
+    fn last_data(&self, view: View) -> Option<Fetched> {
+        match view {
+            View::Mine => self.mine_age,
+            View::Reviews => self.reviews_age,
         }
     }
 
@@ -138,9 +148,15 @@ impl Schedule {
         }
         if due.mine && facts.mine_ok {
             self.mine = fetched;
+            if facts.mine_data_updated {
+                self.mine_age = fetched;
+            }
         }
         if due.reviews && facts.reviews_ok {
             self.reviews = fetched;
+            if facts.reviews_data_updated {
+                self.reviews_age = fetched;
+            }
         }
         if due.shipments && facts.shipment_scan_ok {
             self.shipments = fetched;
@@ -154,8 +170,8 @@ impl Schedule {
         view: View,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Option<String> {
-        let shown = self.last(view)?;
-        let other = self.last(view.toggle())?;
+        let shown = self.last_data(view)?;
+        let other = self.last_data(view.toggle())?;
         if shown.refresh >= other.refresh {
             return None;
         }
@@ -174,6 +190,11 @@ impl Schedule {
     #[cfg(test)]
     pub(super) fn last_success_round(&self, view: View) -> Option<u64> {
         self.last(view).map(|fetched| fetched.refresh)
+    }
+
+    #[cfg(test)]
+    pub(super) fn shipments_at_mine_refresh(&self) -> Option<u64> {
+        self.shipments_at_mine_refresh
     }
 }
 
