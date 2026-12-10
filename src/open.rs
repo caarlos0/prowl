@@ -5,8 +5,6 @@
 
 use std::process::{Command, Stdio};
 
-const TOKEN_ENV: &str = "OSC7577_TOKEN";
-
 /// The platform opener command and any fixed leading args it takes before the
 /// URL: macOS `open`, Windows `rundll32`, everything else `xdg-open`.
 fn opener() -> (&'static str, &'static [&'static str]) {
@@ -38,11 +36,10 @@ fn command(url: &str) -> std::io::Result<Command> {
         ));
     }
     let (cmd, args) = opener();
-    let mut command = Command::new(cmd);
+    let mut command = crate::cmd::command(cmd);
     command
         .args(args)
         .arg(url)
-        .env_remove(TOKEN_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -52,6 +49,7 @@ fn command(url: &str) -> std::io::Result<Command> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uncurses::ansi::program_resume::TOKEN_ENV;
 
     #[test]
     fn opener_does_not_inherit_resume_token() {

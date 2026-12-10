@@ -2,21 +2,29 @@
 //! the dashboard draws: PR approval, conflicts, the check-run semaphore, and
 //! review state. Catppuccin Mocha colors, Nerd Font glyphs, 24-bit truecolor.
 
-#![allow(clippy::disallowed_methods)]
-
 use uncurses::color::Color;
 use uncurses::style::Style;
 
 // Catppuccin Mocha palette (the subset the dashboard uses).
+#[allow(clippy::disallowed_methods)]
 pub const GREEN: Color = Color::rgb(166, 227, 161); // #a6e3a1
+#[allow(clippy::disallowed_methods)]
 pub const RED: Color = Color::rgb(243, 139, 168); // #f38ba8
+#[allow(clippy::disallowed_methods)]
 pub const YELLOW: Color = Color::rgb(249, 226, 175); // #f9e2af
+#[allow(clippy::disallowed_methods)]
 pub const MAUVE: Color = Color::rgb(203, 166, 247); // #cba6f7
+#[allow(clippy::disallowed_methods)]
 pub const PEACH: Color = Color::rgb(250, 179, 135); // #fab387
+#[allow(clippy::disallowed_methods)]
 pub const BLUE: Color = Color::rgb(137, 180, 250); // #89b4fa
+#[allow(clippy::disallowed_methods)]
 pub const LAVENDER: Color = Color::rgb(180, 190, 254); // #b4befe
+#[allow(clippy::disallowed_methods)]
 pub const PINK: Color = Color::rgb(245, 194, 231); // #f5c2e7 — unread change marker
+#[allow(clippy::disallowed_methods)]
 pub const OVERLAY: Color = Color::rgb(147, 153, 178); // #9399b2 — muted accent (help legend)
+#[allow(clippy::disallowed_methods)]
 pub const SURFACE: Color = Color::rgb(69, 71, 90); // #45475a — selected-row background
 
 /// Coarse CI/merge state of an open PR. It is no longer rendered directly (the

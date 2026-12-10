@@ -89,10 +89,8 @@ pub fn detect_repo() -> Result<Repo> {
 }
 
 fn git_remote_command() -> Command {
-    let mut command = Command::new("git");
-    command
-        .args(["remote", "get-url", "origin"])
-        .env_remove(uncurses::ansi::program_resume::TOKEN_ENV);
+    let mut command = crate::cmd::command("git");
+    command.args(["remote", "get-url", "origin"]);
     command
 }
 
