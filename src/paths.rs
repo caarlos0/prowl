@@ -27,7 +27,12 @@ fn resolve_with(
     let base = non_empty(xdg)
         .or_else(|| non_empty(appdata))
         .map(PathBuf::from)
-        .or_else(|| non_empty("HOME").map(|home| PathBuf::from(home).join(home_subdir)))?;
+        .or_else(|| {
+            let home = non_empty("HOME");
+            #[cfg(windows)]
+            let home = home.or_else(|| non_empty("USERPROFILE"));
+            home.map(|home| PathBuf::from(home).join(home_subdir))
+        })?;
     Some(base.join("prowl"))
 }
 
@@ -42,7 +47,7 @@ mod tests {
             ("XDG_CACHE_HOME", "/xdg-cache"),
         ];
         let appdata = [("APPDATA", "/appdata"), ("LOCALAPPDATA", "/localappdata")];
-        let home = [("HOME", "/home")];
+        let home = [("HOME", "/home"), ("USERPROFILE", "/profile")];
         let empty_xdg = [("XDG_CONFIG_HOME", ""), ("XDG_CACHE_HOME", "")];
         let empty_appdata = [("APPDATA", ""), ("LOCALAPPDATA", "")];
         let empty_home = [("HOME", "")];
@@ -74,7 +79,6 @@ mod tests {
                 None,
             ),
             (vec![], None, None),
-            (vec![("USERPROFILE", "/profile")], None, None),
         ] {
             let env = |name: &str| {
                 vars.iter()
@@ -85,6 +89,47 @@ mod tests {
             let expected_cache = cache.map(PathBuf::from);
             assert_eq!(config_dir_with(env), expected_config, "config: {vars:?}");
             assert_eq!(cache_dir_with(env), expected_cache, "cache: {vars:?}");
+        }
+    }
+
+    #[test]
+    fn userprofile_is_a_windows_only_fallback() {
+        for (vars, has_profile) in [
+            (vec![("USERPROFILE", "/profile")], true),
+            (
+                vec![
+                    ("XDG_CONFIG_HOME", ""),
+                    ("XDG_CACHE_HOME", ""),
+                    ("APPDATA", ""),
+                    ("LOCALAPPDATA", ""),
+                    ("HOME", ""),
+                    ("USERPROFILE", "/profile"),
+                ],
+                true,
+            ),
+            (vec![("USERPROFILE", "")], false),
+            (vec![("HOME", ""), ("USERPROFILE", "")], false),
+        ] {
+            let env = |name: &str| {
+                vars.iter()
+                    .find(|&&(key, _)| key == name)
+                    .map(|&(_, value)| OsString::from(value))
+            };
+            let profile = (cfg!(windows) && has_profile).then(|| PathBuf::from("/profile"));
+            assert_eq!(
+                config_dir_with(env),
+                profile
+                    .as_ref()
+                    .map(|path| path.join(".config").join("prowl")),
+                "config: {vars:?}"
+            );
+            assert_eq!(
+                cache_dir_with(env),
+                profile
+                    .as_ref()
+                    .map(|path| path.join(".cache").join("prowl")),
+                "cache: {vars:?}"
+            );
         }
     }
 

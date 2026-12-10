@@ -178,6 +178,8 @@ in this order:
 2. `$APPDATA/prowl/config`
 3. `$HOME/.config/prowl/config`
 
+On Windows, prowl uses a non-empty `USERPROFILE` if `HOME` is empty or unset.
+
 Write one setting per line: a long flag name without `--`, a space, and its
 value.
 
