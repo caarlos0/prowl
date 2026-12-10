@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -17,10 +17,11 @@ impl ConfigDir {
     }
 
     fn write(&self, path: &str, text: impl AsRef<[u8]>) -> PathBuf {
-        let path = self.0.join(path);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, text).unwrap();
-        path
+        let mut dest = self.0.clone();
+        dest.extend(Path::new(path).components());
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, text).unwrap();
+        dest
     }
 
     fn command(&self) -> Command {
@@ -94,7 +95,7 @@ fn config_errors_report_path_and_line_even_when_cli_overrides_the_value() {
 #[test]
 fn help_version_and_cli_errors_do_not_read_config() {
     let dir = ConfigDir::new();
-    std::fs::create_dir_all(dir.0.join("prowl/config")).unwrap();
+    std::fs::create_dir_all(dir.0.join("prowl").join("config")).unwrap();
     for arg in ["--help", "--version"] {
         let output = dir.command().arg(arg).output().unwrap();
         assert!(output.status.success(), "{arg}: {output:?}");
@@ -149,7 +150,7 @@ fn quota_config_validation_and_zero_override() {
 #[test]
 fn unreadable_or_non_utf8_config_is_not_silently_ignored() {
     let dir = ConfigDir::new();
-    let path = dir.0.join("prowl/config");
+    let path = dir.0.join("prowl").join("config");
     std::fs::create_dir_all(&path).unwrap();
     let output = dir.command().output().unwrap();
     let error = failure(&output, 1);
