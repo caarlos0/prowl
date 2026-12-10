@@ -10,8 +10,9 @@ use crate::timefmt;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// Bump when the cached data model changes; older files are then ignored.
-const VERSION: u32 = 18;
+/// Bump when the cached data model changes; older versions need explicit support.
+const VERSION: u32 = 19;
+const UNFILTERED_MERGED_VERSION: u32 = 18;
 
 /// A loaded cache entry.
 #[derive(Deserialize)]
@@ -56,6 +57,9 @@ fn parse(bytes: &[u8], required: bool, sort_open: OpenSort) -> Option<Cached> {
     if !compatible(&cached, required) {
         return None;
     }
+    if cached.version == UNFILTERED_MERGED_VERSION {
+        cached.sections.merged = None;
+    }
     if let Some(rows) = &mut cached.sections.prs {
         prs::sort_rows(rows, sort_open);
     }
@@ -63,7 +67,7 @@ fn parse(bytes: &[u8], required: bool, sort_open: OpenSort) -> Option<Cached> {
 }
 
 fn compatible(cached: &Cached, required: bool) -> bool {
-    cached.version == VERSION && cached.required == required
+    matches!(cached.version, VERSION | UNFILTERED_MERGED_VERSION) && cached.required == required
 }
 
 /// Write the current sections to the cache (best-effort; failures are ignored).
@@ -199,9 +203,28 @@ mod tests {
     }
 
     #[test]
+    fn prior_cache_keeps_other_sections_but_discards_unfiltered_merged_rows() {
+        let sections = Sections {
+            merged: Some(Vec::new()),
+            reviewed_merged: Some(Vec::new()),
+            ..Sections::EMPTY
+        };
+        let encoded = serde_json::to_vec(&CacheRef {
+            version: UNFILTERED_MERGED_VERSION,
+            required: false,
+            saved_at: "12:00:00",
+            sections: &sections,
+        })
+        .unwrap();
+        let cached = parse(&encoded, false, OpenSort::Updated).unwrap();
+        assert!(cached.sections.merged.is_none());
+        assert_eq!(cached.sections.reviewed_merged, sections.reviewed_merged);
+    }
+
+    #[test]
     fn older_cache_versions_are_invalidated() {
         let encoded = serde_json::to_vec(&CacheRef {
-            version: VERSION - 1,
+            version: UNFILTERED_MERGED_VERSION - 1,
             required: false,
             saved_at: "12:00:00",
             sections: &Sections::EMPTY,

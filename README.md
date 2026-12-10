@@ -86,7 +86,9 @@ The default view has four sections:
 
 - **My open PRs**: sorted by last update, newest first. Use `--sort-open created` to sort by creation time. A PR in the merge queue is listed only under Merge Queue.
 - **Merge Queue**: each entry shows `WAIT` (time in the queue), `BUILD` (time its merge commit has been building, `—` until a job starts), and its own check semaphore.
-- **My merged PRs**: recently merged PRs and the release that shipped each one. `—` means not released yet, `?` means unknown.
+- **My merged PRs**: your recent PRs merged into the repository's default
+  branch, with the release that shipped each one. `—` means not released yet,
+  and `?` means unknown.
 - **My Shipments**: how many commits you shipped in the next release and in the last four.
 
 Each open PR shows:

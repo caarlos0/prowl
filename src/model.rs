@@ -779,7 +779,7 @@ pub(crate) struct WatchQueryOptions<'a> {
     pub(crate) no_draft: bool,
     pub(crate) include_mine: bool,
     pub(crate) include_queue: bool,
-    pub(crate) include_mine_merged: bool,
+    pub(crate) mine_merged_query: Option<&'a str>,
 }
 
 pub(crate) struct MineReviewsQueueResults {
@@ -814,9 +814,9 @@ pub(crate) fn fetch_mine_queue_reviews_with_context_memo(
             "requested": requested,
             "reviewed": reviewed,
             "reviewedMerged": reviewed_merged_search(repo, me, options.since),
-            "mineMerged": merged_search(repo, me, options.since),
+            "mineMerged": options.mine_merged_query.unwrap_or_default(),
             "mergedLimit": options.merged_limit.clamp(1, 100),
-            "includeMineMerged": options.include_mine_merged,
+            "includeMineMerged": options.mine_merged_query.is_some(),
         }),
     )?;
     let mine_errors = alias_errors(&errors, MINE_QUERY_ROOTS, WATCH_QUERY_ROOTS);
@@ -831,7 +831,7 @@ pub(crate) fn fetch_mine_queue_reviews_with_context_memo(
             required_only,
             include_mine: options.include_mine,
             include_queue: options.include_queue,
-            include_merged: options.include_mine_merged,
+            include_merged: options.mine_merged_query.is_some(),
         },
         memo,
     );
@@ -1839,27 +1839,25 @@ pub fn merged_query(limit: usize) -> String {
     )
 }
 
-pub fn merged_search(repo: &Repo, me: &str, since: &str) -> String {
+pub fn merged_search(repo: &Repo, me: &str, since: &str, base: &str) -> String {
     // GitHub search can't sort by merge time, but a merge bumps `updatedAt` and
     // later edits only bump it further, so `updated-desc` still surfaces the most
     // recently merged PRs when the result is capped (rows are re-sorted by
     // `mergedAt` for display).
+    let base = base.replace('"', "\\\"");
     format!(
-        "repo:{}/{} is:pr is:merged author:{} merged:>={} sort:updated-desc",
+        "repo:{}/{} is:pr is:merged author:{} base:\"{base}\" merged:>={} sort:updated-desc",
         repo.owner, repo.name, me, since
     )
 }
 
 pub(crate) fn fetch_merged_with_errors(
     client: &Client,
-    repo: &Repo,
-    me: &str,
-    since: &str,
+    query: &str,
     limit: usize,
 ) -> Result<GraphqlData<Vec<MergedNode>>> {
-    let q = merged_search(repo, me, since);
     let (data, errors): (MergedData, _) =
-        client.graphql_with_errors(&merged_query(limit), serde_json::json!({ "q": q }))?;
+        client.graphql_with_errors(&merged_query(limit), serde_json::json!({ "q": query }))?;
     Ok(GraphqlData {
         data: data.search.nodes,
         errors,
@@ -2293,8 +2291,8 @@ mod tests {
     fn reviews_query_aliases_merged_searches() {
         let repo = Repo::parse("o/r").unwrap();
         assert_eq!(
-            merged_search(&repo, "me", "2026-01-01"),
-            "repo:o/r is:pr is:merged author:me merged:>=2026-01-01 sort:updated-desc"
+            merged_search(&repo, "me", "2026-01-01", "release/stable"),
+            r#"repo:o/r is:pr is:merged author:me base:"release/stable" merged:>=2026-01-01 sort:updated-desc"#
         );
         assert_eq!(
             reviewed_merged_search(&repo, "me", "2026-01-01"),

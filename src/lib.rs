@@ -234,10 +234,11 @@ struct FetchedReviewSections {
 }
 
 #[derive(Clone, Copy)]
-struct MineSectionsToFetch {
+struct PrSectionsToFetch<'a> {
     mine: bool,
     queue: bool,
-    merged: bool,
+    merged: Option<&'a str>,
+    reviews: bool,
 }
 
 #[derive(Default)]
@@ -790,42 +791,48 @@ fn fetch_scheduled_with_context_memo(
 ) -> FetchOutcome {
     let mut issues = Vec::new();
     let shipments = due.mine && due.shipments && cli.show_shipments();
+    let merged_due = due.mine && cli.show_merged();
     let mut shipment_scan = shipments;
-    let (branch_error, default_branch) = if shipments {
-        let error = resolve_default_branch(client, repo, default_branch);
-        (error, default_branch.as_deref())
+    let branch_error = if shipments || merged_due {
+        resolve_default_branch(client, repo, default_branch, merged_due)
     } else {
-        (None, None)
+        None
     };
+    let default_branch = default_branch.as_deref();
 
     let (commit_stats, mut release_map) =
         fetch_release_data(cli, client, repo, me, default_branch, due, &mut issues);
     if let (Some(branch), Some(stats)) = (default_branch, &commit_stats) {
         set_upcoming_url(&mut issues, repo, stats, branch);
     }
-    if let Some(error) = branch_error
-        && commit_stats.as_ref().is_some_and(|stats| stats.available)
-    {
-        issues.push(FetchIssue::new(FetchScope::Upcoming, &error));
+    if let Some(error) = &branch_error {
+        if commit_stats.as_ref().is_some_and(|stats| stats.available) {
+            issues.push(FetchIssue::new(FetchScope::Upcoming, error));
+        }
+        if merged_due {
+            issues.push(FetchIssue::new(FetchScope::Merged, error));
+        }
     }
 
-    let (fetched_reviews, mine_sections) =
-        if due.mine && due.reviews && (cli.show_mine() || cli.show_queue() || cli.show_merged()) {
-            fetch_mine_reviews_sections(cli, client, repo, me, &mut issues, required_context_memo)
-        } else {
-            let fetched_reviews =
-                fetch_review_sections(cli, client, repo, me, due.reviews, &mut issues);
-            let mine_sections = fetch_mine_sections(
-                cli,
-                client,
-                repo,
-                me,
-                due.mine,
-                &mut issues,
-                required_context_memo,
-            );
-            (fetched_reviews, mine_sections)
-        };
+    let merged_query = default_branch.filter(|_| merged_due).map(|branch| {
+        let since = timefmt::since_date(&cli.merged_window);
+        model::merged_search(repo, me, &since, branch)
+    });
+    let requested = PrSectionsToFetch {
+        mine: due.mine && cli.show_mine(),
+        queue: due.mine && cli.show_queue(),
+        merged: merged_query.as_deref(),
+        reviews: due.reviews,
+    };
+    let (fetched_reviews, mine_sections) = fetch_pr_sections(
+        cli,
+        client,
+        repo,
+        me,
+        requested,
+        &mut issues,
+        required_context_memo,
+    );
     let merged_nodes = mine_sections.merged_nodes;
     if due.mine
         && due.shipments
@@ -884,22 +891,37 @@ fn fetch_scheduled_with_context_memo(
     }
 }
 
+fn fetch_pr_sections(
+    cli: &Cli,
+    client: &Client,
+    repo: &Repo,
+    me: &str,
+    requested: PrSectionsToFetch<'_>,
+    issues: &mut Vec<FetchIssue>,
+    memo: Option<&mut model::RequiredContextMemo>,
+) -> (FetchedReviewSections, FetchedMineSections) {
+    if requested.reviews && (requested.mine || requested.queue || requested.merged.is_some()) {
+        fetch_mine_reviews_sections(cli, client, repo, me, requested, issues, memo)
+    } else {
+        let reviews = fetch_review_sections(cli, client, repo, me, requested.reviews, issues);
+        let mine = fetch_mine_sections(cli, client, repo, me, requested, issues, memo);
+        (reviews, mine)
+    }
+}
+
 fn fetch_mine_sections(
     cli: &Cli,
     client: &Client,
     repo: &Repo,
     me: &str,
-    want_mine: bool,
+    sections: PrSectionsToFetch<'_>,
     issues: &mut Vec<FetchIssue>,
     mut required_context_memo: Option<&mut model::RequiredContextMemo>,
 ) -> FetchedMineSections {
-    let sections = MineSectionsToFetch {
-        mine: want_mine && cli.show_mine(),
-        queue: want_mine && cli.show_queue(),
-        merged: want_mine && cli.show_merged(),
-    };
     let mut context_cache = model::RequiredContextCache::default();
-    if (sections.mine && sections.queue) || (sections.merged && (sections.mine || sections.queue)) {
+    if (sections.mine && sections.queue)
+        || (sections.merged.is_some() && (sections.mine || sections.queue))
+    {
         return fetch_combined_mine_sections(
             cli,
             client,
@@ -934,10 +956,9 @@ fn fetch_mine_sections(
                 required_context_memo,
             )
         }),
-        merged: sections.merged.then(|| {
-            let since = timefmt::since_date(&cli.merged_window);
-            model::fetch_merged_with_errors(client, repo, me, &since, cli.merged_limit)
-        }),
+        merged: sections
+            .merged
+            .map(|query| model::fetch_merged_with_errors(client, query, cli.merged_limit)),
     };
     map_mine_section_results(cli, me, fetched, issues)
 }
@@ -948,15 +969,11 @@ fn fetch_combined_mine_sections(
     client: &Client,
     repo: &Repo,
     me: &str,
-    sections: MineSectionsToFetch,
+    sections: PrSectionsToFetch<'_>,
     context_cache: &mut model::RequiredContextCache,
     issues: &mut Vec<FetchIssue>,
     memo: Option<&mut model::RequiredContextMemo>,
 ) -> FetchedMineSections {
-    let merged_search = sections.merged.then(|| {
-        let since = timefmt::since_date(&cli.merged_window);
-        model::merged_search(repo, me, &since)
-    });
     match model::fetch_mine_sections_with_context_memo(
         client,
         repo,
@@ -968,9 +985,7 @@ fn fetch_combined_mine_sections(
             required_only: cli.required,
             include_mine: sections.mine,
             include_queue: sections.queue,
-            merged: merged_search
-                .as_deref()
-                .map(|query| (query, cli.merged_limit)),
+            merged: sections.merged.map(|query| (query, cli.merged_limit)),
         },
         memo,
     ) {
@@ -1021,7 +1036,7 @@ fn map_mine_section_results(
 }
 
 fn failed_mine_sections(
-    sections: MineSectionsToFetch,
+    sections: PrSectionsToFetch<'_>,
     error: &anyhow::Error,
     issues: &mut Vec<FetchIssue>,
 ) -> FetchedMineSections {
@@ -1031,7 +1046,7 @@ fn failed_mine_sections(
     if sections.mine {
         issues.push(FetchIssue::new(FetchScope::Mine, error));
     }
-    if sections.merged {
+    if sections.merged.is_some() {
         issues.push(FetchIssue::new(FetchScope::Merged, error));
     }
     FetchedMineSections::default()
@@ -1041,16 +1056,22 @@ fn resolve_default_branch(
     client: &Client,
     repo: &Repo,
     branch: &mut Option<String>,
+    for_merged: bool,
 ) -> Option<anyhow::Error> {
     if branch.is_some() {
         return None;
     }
-    match client.default_branch(repo) {
+    let resolved = if for_merged {
+        client.default_branch_with_fallback(repo)
+    } else {
+        client.default_branch(repo)
+    };
+    match resolved {
         Ok(resolved) => {
             *branch = Some(resolved);
             None
         }
-        Err(error) => Some(error),
+        Err(error) => Some(error.context("resolving the default branch")),
     }
 }
 
@@ -1212,6 +1233,7 @@ fn fetch_mine_reviews_sections(
     client: &Client,
     repo: &Repo,
     me: &str,
+    sections: PrSectionsToFetch<'_>,
     issues: &mut Vec<FetchIssue>,
     memo: Option<&mut model::RequiredContextMemo>,
 ) -> (FetchedReviewSections, FetchedMineSections) {
@@ -1229,9 +1251,9 @@ fn fetch_mine_reviews_sections(
             since: &since,
             merged_limit: cli.merged_limit,
             no_draft: cli.no_draft,
-            include_mine: cli.show_mine(),
-            include_queue: cli.show_queue(),
-            include_mine_merged: cli.show_merged(),
+            include_mine: sections.mine,
+            include_queue: sections.queue,
+            mine_merged_query: sections.merged,
         },
         memo,
     ) {
@@ -1239,17 +1261,10 @@ fn fetch_mine_reviews_sections(
             map_reviews_and_merged(cli, fetched.reviews, issues),
             map_mine_section_results(cli, me, fetched.mine, issues),
         ),
-        Err(error) => {
-            let sections = MineSectionsToFetch {
-                mine: cli.show_mine(),
-                queue: cli.show_queue(),
-                merged: cli.show_merged(),
-            };
-            (
-                failed_review_sections(&error, issues),
-                failed_mine_sections(sections, &error, issues),
-            )
-        }
+        Err(error) => (
+            failed_review_sections(&error, issues),
+            failed_mine_sections(sections, &error, issues),
+        ),
     }
 }
 
@@ -2052,8 +2067,8 @@ fn run_once_session(
     paint_loading(program.screen_mut())?;
 
     // Fetch off-thread so `q` stays live during network I/O. `me` and the
-    // default branch (when shipments need it) are resolved here too, so even
-    // the first round-trip never blocks the abort key.
+    // default branch are resolved here too, so the first round-trip never blocks
+    // the abort key.
     let (cli2, client2, repo2) = (cli.clone(), client.clone(), repo.clone());
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -3064,9 +3079,8 @@ impl<'a> App<'a> {
     /// input, so quit/`?`/resize stay live and no network I/O ever blocks the UI.
     /// The result arrives over a channel; pressing quit returns immediately and
     /// abandons the in-flight request (the thread is reaped at process exit).
-    /// `me` and the default branch (when shipments need it) are resolved here
-    /// too (once), so even the first round-trip never freezes input. `Ctrl-R`
-    /// is ignored — a fetch is already in flight.
+    /// Resolve `me` and the default branch here so the first round-trip never
+    /// freezes input. `Ctrl-R` is ignored while a fetch is in flight.
     fn fetch_responsive(&mut self, due: Due) -> Result<Flow> {
         // The footer says `^R refreshing` (with `^R` dimmed) for the duration.
         self.refreshing = true;
@@ -5771,6 +5785,89 @@ mod tests {
         (GRAPHQL.to_string(), data.to_string())
     }
 
+    fn mixed_branch_server() -> (Client, github::fake::Fake) {
+        let (client, fake) = github::fake::client([
+            (
+                "GET /repos/o/r".into(),
+                r#"{"default_branch":"release/stable"}"#.into(),
+            ),
+            (RELEASES.into(), "[]".into()),
+        ]);
+        let empty: serde_json::Value = serde_json::from_str(&graphql(&[]).1).unwrap();
+        fake.set_graphql_responder(move |body| {
+            let vars = &body["variables"];
+            let (alias, query) = if vars["includeMineMerged"] == true {
+                ("mineMerged", &vars["mineMerged"])
+            } else {
+                ("search", &vars["q"])
+            };
+            let mut answer = empty.clone();
+            if let Some(query) = query.as_str()
+                && query.contains("is:merged")
+            {
+                let filtered = query.contains(r#"base:"release/stable""#);
+                let mut nodes = Vec::new();
+                for (number, title) in [
+                    (42, "fix: patch the legacy branch"),
+                    (41, "feat: ship to the default branch"),
+                ] {
+                    if !filtered || number == 41 {
+                        nodes.push(serde_json::json!({
+                            "number": number,
+                            "title": title,
+                            "url": format!("https://github.com/o/r/pull/{number}"),
+                            "mergedAt": format!("2026-12-10T00:00:{:02}Z", number - 40),
+                        }));
+                    }
+                }
+                if vars["mergedLimit"] == 1 || body["query"].as_str().unwrap().contains("first: 1,")
+                {
+                    nodes.truncate(1);
+                }
+                answer["data"][alias]["nodes"] = nodes.into();
+            }
+            assert!(
+                !vars["reviewedMerged"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("base:")
+            );
+            answer.to_string()
+        });
+        (client, fake)
+    }
+
+    #[test]
+    fn mine_merged_filters_the_default_branch_before_the_result_limit() {
+        let repo = Repo::parse("o/r").unwrap();
+        for (sections, watch) in [
+            ("merged", false),
+            ("mine,merged", false),
+            ("queue,merged", false),
+            ("merged", true),
+        ] {
+            let cli =
+                Cli::try_parse_from(["prowl", "--only", sections, "--merged-limit", "1"]).unwrap();
+            let (client, fake) = mixed_branch_server();
+            let mut branch = None;
+            for _ in 0..2 {
+                let outcome = fetch(&cli, &client, &repo, "me", &mut branch, true, watch);
+                assert!(outcome.issues.is_empty(), "{:?}", outcome.issues);
+                let [merged] = outcome.sections.merged.as_deref().unwrap() else {
+                    panic!("expected exactly one merged PR");
+                };
+                assert_eq!(merged.number, 41, "{sections}, watch={watch}");
+            }
+            assert_eq!(
+                fake.requests()
+                    .iter()
+                    .filter(|r| *r == "GET /repos/o/r")
+                    .count(),
+                1
+            );
+        }
+    }
+
     /// Releases v2 and v1: PR 3 is unreleased, PR 2 shipped in v2, PR 1 in v1.
     fn tagged_with_merged(numbers: &[i64]) -> Vec<(String, String)> {
         let routes = [
@@ -5960,7 +6057,7 @@ mod tests {
             &client,
             &repo,
             "me",
-            &mut None,
+            &mut Some("main".into()),
             Due {
                 mine: true,
                 reviews: true,
@@ -8070,15 +8167,15 @@ mod tests {
             ("once_reviews", &["--view", "reviews"], false, 1, 1),
             ("once_queue", &["--only", "queue"], false, 1, 1),
             ("once_mine", &["--only", "mine"], false, 1, 1),
-            ("once_merged", &["--only", "merged"], false, 4, 1),
+            ("once_merged", &["--only", "merged"], false, 5, 1),
             ("once_shipments", &["--only", "shipments"], false, 6, 0),
             ("once_mine_view", &[], false, 6, 1),
-            ("once_mine_merged", &["--only", "mine,merged"], false, 4, 1),
+            ("once_mine_merged", &["--only", "mine,merged"], false, 5, 1),
             (
                 "once_queue_merged",
                 &["--only", "queue,merged"],
                 false,
-                4,
+                5,
                 1,
             ),
             ("watch_mine_view", &[], true, 6, 1),
@@ -8130,7 +8227,7 @@ mod tests {
             ) {
                 assert_merged_before_release_scan(name, &requests);
             }
-            let branch_gets = usize::from(sections.commits.is_some());
+            let branch_gets = usize::from(sections.commits.is_some() || sections.merged.is_some());
             assert_eq!(
                 requests
                     .iter()
@@ -8220,9 +8317,12 @@ mod tests {
         let counter = identities.clone();
         let sections = graphql(&[3, 2, 1]).1;
         fake.set_graphql_responder(move |body| {
-            if body["query"].as_str() == Some("query { viewer { login } }") {
+            let query = body["query"].as_str().unwrap();
+            if query == "query { viewer { login } }" {
                 counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 r#"{"data":{"viewer":{"login":"me"}}}"#.to_string()
+            } else if query.contains("defaultBranchRef { name }") {
+                r#"{"data":{"repository":{"defaultBranchRef":{"name":"main"}}}}"#.to_string()
             } else {
                 sections.clone()
             }
@@ -8346,12 +8446,13 @@ mod tests {
         let stats = outcome.sections.commits.as_ref().unwrap();
         assert!(stats.available);
         assert!(stats.upcoming.is_some());
+        assert_eq!(outcome.sections.merged.as_ref().map(Vec::len), Some(3));
         assert!(!outcome.status().contains("upcoming unavailable"));
-        assert_eq!(fake.requests(), ["GET /user", GRAPHQL, GRAPHQL]);
+        assert_eq!(fake.requests(), ["GET /user", GRAPHQL, GRAPHQL, GRAPHQL]);
     }
 
     #[test]
-    fn default_branch_lookup_failure_marks_upcoming_unavailable() {
+    fn default_branch_lookup_failure_leaves_only_branch_dependent_data_unavailable() {
         let cli = Cli::try_parse_from(["prowl"]).unwrap();
         let (client, fake) = github::fake::client(tagged());
         let due = Schedule::default().next(View::Mine, false, true);
@@ -8370,10 +8471,24 @@ mod tests {
                 .iter()
                 .map(|issue| issue.scope)
                 .collect::<Vec<_>>(),
-            [FetchScope::Upcoming]
+            [FetchScope::Upcoming, FetchScope::Merged]
         );
+        assert!(outcome.sections.merged.is_none());
+        assert!(outcome.sections.prs.is_some());
+        assert!(outcome.sections.reviews.is_some());
         assert!(outcome.sections.commits.as_ref().unwrap().available);
         assert_eq!(fake.requests()[0], "GET /repos/o/r");
+
+        let (previous, _) = fetch_offline(&["prowl"], tagged());
+        let merged = previous.merged.clone();
+        let reconciled = outcome.reconcile(Some(previous));
+        assert_eq!(reconciled.sections.merged, merged);
+        assert!(
+            reconciled
+                .issues
+                .iter()
+                .any(|issue| issue.scope == FetchScope::Merged && issue.stale)
+        );
     }
 
     #[test]
@@ -8699,8 +8814,10 @@ mod tests {
         };
 
         assert_eq!(branch, None);
-        assert_eq!(first.issues.len(), 1);
+        assert_eq!(first.issues.len(), 2);
         assert_eq!(first.issues[0].scope, FetchScope::Upcoming);
+        assert_eq!(first.issues[1].scope, FetchScope::Merged);
+        assert!(first.sections.merged.is_none());
         assert!(first.status().contains("upcoming unavailable"));
         let first_stats = first.sections.commits.as_ref().unwrap();
         assert!(first_stats.available);
@@ -8712,10 +8829,6 @@ mod tests {
                 .map(|release| { (release.tag.as_str(), release.count.as_ref().unwrap().mine) })
                 .collect::<Vec<_>>(),
             [("v2", 1), ("v1", 1)]
-        );
-        assert_eq!(
-            shipped(&first.sections),
-            [(3, None), (2, Some("v2".into())), (1, Some("v1".into()))]
         );
         assert!(
             first_requests
