@@ -875,11 +875,6 @@ fn parse_mine_queue_response(
     let mine_error = mine_queue_graphql_error(errors, false);
     let queue_error = mine_queue_graphql_error(errors, true);
 
-    let merged = merged.map(|search| {
-        let first_page =
-            merged_alias_page::<PagedMergedNodes>(data, errors, "mineMerged", MINE_QUERY_ROOTS)?;
-        collect_merged_pages(client, search, first_page)
-    });
     let repository = data.get("repository").filter(|value| !value.is_null());
     let default_branch_ref = repository
         .and_then(|repository| repository.get("defaultBranchRef"))
@@ -947,6 +942,11 @@ fn parse_mine_queue_response(
             ),
             Err(parse_error) => Err(mine_error.unwrap_or(parse_error)),
         }
+    });
+    let merged = merged.map(|search| {
+        let first_page =
+            merged_alias_page::<PagedMergedNodes>(data, errors, "mineMerged", MINE_QUERY_ROOTS)?;
+        collect_merged_pages(client, search, first_page)
     });
     MineSectionResults {
         mine,
@@ -2690,6 +2690,88 @@ mod tests {
         );
         let messages: Vec<_> = result.errors.iter().map(|e| e.message.as_str()).collect();
         assert_eq!(messages, vec!["page 1 partial", "page 2 partial"]);
+    }
+
+    #[test]
+    fn mine_continuation_finishes_before_merged_continuation_hits_rate_limit() {
+        let (client, fake) = crate::github::fake::client([]);
+        let pr_json = |number: i64| {
+            serde_json::json!({
+                "number": number,
+                "title": format!("Open PR {number}"),
+                "url": format!("https://github.com/o/r/pull/{number}"),
+                "isDraft": false,
+                "reviewThreads": { "totalCount": 0, "nodes": [] },
+                "commits": { "nodes": [] },
+            })
+        };
+        fake.set_graphql_responder(move |body| {
+            match body["variables"]["after"].as_str() {
+                None => serde_json::json!({
+                    "data": {
+                        "repository": { "defaultBranchRef": null, "mergeQueue": null },
+                        "search": {
+                            "pageInfo": { "hasNextPage": true, "endCursor": "mine-c1" },
+                            "nodes": [pr_json(10)],
+                        },
+                        "mineMerged": {
+                            "pageInfo": { "hasNextPage": true, "endCursor": "merged-c1" },
+                            "nodes": [merged_node_json(42, Some("MAIN"))],
+                        },
+                    }
+                }),
+                Some("mine-c1") => serde_json::json!({
+                    "data": {
+                        "repository": { "defaultBranchRef": null, "mergeQueue": null },
+                        "search": {
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [pr_json(11)],
+                        },
+                    }
+                }),
+                Some("merged-c1") => serde_json::json!({
+                    "errors": [{
+                        "type": "RATE_LIMITED",
+                        "message": "You have exceeded a secondary rate limit."
+                    }]
+                }),
+                other => panic!("unexpected cursor: {other:?}"),
+            }
+            .to_string()
+        });
+
+        let repo = Repo::parse("o/r").unwrap();
+        let mut cache = RequiredContextCache::default();
+        let results = fetch_mine_sections_with_context_memo(
+            &client,
+            &repo,
+            "me",
+            &mut cache,
+            MineSectionRequest {
+                sort: OpenSort::Updated,
+                no_draft: false,
+                required_only: false,
+                include_mine: true,
+                include_queue: false,
+                merged: Some(MergedSearch::new(
+                    r#"repo:o/r is:pr is:merged author:me base:"main""#,
+                    "main",
+                    1,
+                )),
+            },
+            None,
+        )
+        .unwrap();
+
+        let mine = results.mine.unwrap().unwrap();
+        let mine_numbers: Vec<_> = mine.data.iter().map(|pr| pr.number).collect();
+        assert_eq!(mine_numbers, vec![10, 11]);
+        let merged_err = results.merged.unwrap().unwrap_err();
+        assert!(
+            crate::github::is_rate_limited(&merged_err),
+            "expected rate-limit error, got: {merged_err:#}"
+        );
+        assert_eq!(fake.requests().len(), 3);
     }
 
     #[test]
