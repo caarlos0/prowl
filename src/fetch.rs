@@ -347,15 +347,25 @@ impl FetchOutcome {
         }
     }
 
+    fn has_fresh_shipment_data(&self) -> bool {
+        match &self.sections.commits {
+            Some(commits::CommitStats::Available { upcoming, releases }) => {
+                upcoming.is_some()
+                    || releases.iter().any(|release| release.count.is_some())
+                    || !self
+                        .issues
+                        .iter()
+                        .any(|i| i.is_error() && i.scope().is_shipment_scan())
+            }
+            Some(commits::CommitStats::Unavailable) | None => false,
+        }
+    }
+
     fn has_fresh_mine_data(&self) -> bool {
         self.sections.merged.is_some()
             || self.sections.queue.is_some()
             || self.sections.prs.is_some()
-            || self
-                .sections
-                .commits
-                .as_ref()
-                .is_some_and(commits::CommitStats::is_available)
+            || self.has_fresh_shipment_data()
     }
 
     fn has_fresh_reviews_data(&self) -> bool {

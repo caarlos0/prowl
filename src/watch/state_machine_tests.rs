@@ -124,11 +124,13 @@ impl ScopeOutcome {
 enum ScanOutcome {
     Complete {
         capped: bool,
+        untagged: bool,
     },
     WholeError,
     UpcomingError {
         compare_url_known: bool,
         same_url: bool,
+        untagged: bool,
     },
     CountErrors {
         failed_mask: u8,
@@ -146,11 +148,13 @@ impl ScanOutcome {
         match rng.range(8) {
             0..=2 => Self::Complete {
                 capped: rng.chance(1, 3),
+                untagged: rng.chance(1, 4),
             },
             3 => Self::WholeError,
             4 => Self::UpcomingError {
                 compare_url_known: rng.chance(2, 3),
                 same_url: rng.chance(1, 2),
+                untagged: rng.chance(1, 2),
             },
             5..=6 => {
                 let mask = u8::try_from(1 + rng.range(3)).expect("mask fits u8");
@@ -158,7 +162,7 @@ impl ScanOutcome {
                     failed_mask: mask,
                     same_tags: rng.chance(2, 3),
                     same_urls: rng.chance(2, 3),
-                    with_upcoming_err: rng.chance(1, 3),
+                    with_upcoming_err: rng.chance(1, 2),
                 }
             }
             _ => Self::MetadataError {
@@ -233,7 +237,10 @@ impl Step {
             merged: ScopeOutcome::Ok,
             reviews: ScopeOutcome::Ok,
             reviewed_merged: ScopeOutcome::Ok,
-            scan: ScanOutcome::Complete { capped: false },
+            scan: ScanOutcome::Complete {
+                capped: false,
+                untagged: false,
+            },
             mutation_seed,
         }
     }
@@ -635,23 +642,8 @@ fn materialize_shipments_scan(
     issues: &mut Vec<TestIssue>,
 ) -> ScanOutput {
     match *scan {
-        ScanOutcome::Complete { capped } => {
-            world.release_epoch += 1;
-            let releases =
-                make_releases(world.release_epoch, 2 + (world.release_epoch % 3), capped);
-            let upcoming = Some(make_upcoming(
-                &releases[0].tag,
-                1 + (world.release_epoch % 2),
-                capped,
-            ));
-            let fresh_tag = Some(releases[0].tag.clone());
-            world.releases = releases.clone();
-            world.upcoming = upcoming.clone();
-            ScanOutput {
-                commits: Some(CommitStats::Available { upcoming, releases }),
-                fresh_tag,
-                complete: true,
-            }
+        ScanOutcome::Complete { capped, untagged } => {
+            materialize_complete_scan(world, capped, untagged)
         }
         ScanOutcome::WholeError => {
             issues.push(TestIssue::ShipmentScanError("http 500"));
@@ -670,30 +662,8 @@ fn materialize_shipments_scan(
         ScanOutcome::UpcomingError {
             compare_url_known,
             same_url,
-        } => {
-            if !same_url {
-                world.release_epoch += 1;
-                world.releases = make_releases(world.release_epoch, 3, false);
-            }
-            let url = compare_url_known.then(|| {
-                format!(
-                    "https://github.com/o/r/compare/{}...main",
-                    world.releases[0].tag
-                )
-            });
-            issues.push(TestIssue::UpcomingError {
-                compare_url: url,
-                message: "upcoming err",
-            });
-            ScanOutput {
-                commits: Some(CommitStats::Available {
-                    upcoming: None,
-                    releases: world.releases.clone(),
-                }),
-                fresh_tag: Some(world.releases[0].tag.clone()),
-                complete: true,
-            }
-        }
+            untagged,
+        } => materialize_upcoming_error(world, compare_url_known, same_url, untagged, issues),
         ScanOutcome::CountErrors {
             failed_mask,
             same_tags,
@@ -730,6 +700,95 @@ fn materialize_shipments_scan(
     }
 }
 
+fn materialize_complete_scan(world: &mut World, capped: bool, untagged: bool) -> ScanOutput {
+    world.release_epoch += 1;
+    if untagged {
+        let upcoming = Some(Bucket {
+            count: Count {
+                mine: 1 + (world.release_epoch % 2),
+                capped,
+            },
+            url: "https://github.com/o/r/commits/main".into(),
+        });
+        world.releases = Vec::new();
+        world.upcoming = upcoming.clone();
+        return ScanOutput {
+            commits: Some(CommitStats::Available {
+                upcoming,
+                releases: Vec::new(),
+            }),
+            fresh_tag: None,
+            complete: true,
+        };
+    }
+    let releases = make_releases(world.release_epoch, 2 + (world.release_epoch % 3), capped);
+    let upcoming = Some(make_upcoming(
+        &releases[0].tag,
+        1 + (world.release_epoch % 2),
+        capped,
+    ));
+    let fresh_tag = Some(releases[0].tag.clone());
+    world.releases = releases.clone();
+    world.upcoming = upcoming.clone();
+    ScanOutput {
+        commits: Some(CommitStats::Available { upcoming, releases }),
+        fresh_tag,
+        complete: true,
+    }
+}
+
+fn materialize_upcoming_error(
+    world: &mut World,
+    compare_url_known: bool,
+    same_url: bool,
+    untagged: bool,
+    issues: &mut Vec<TestIssue>,
+) -> ScanOutput {
+    if untagged {
+        let url = compare_url_known.then(|| {
+            if same_url {
+                "https://github.com/o/r/commits/main".to_string()
+            } else {
+                "https://github.com/o/r/commits/develop".to_string()
+            }
+        });
+        issues.push(TestIssue::UpcomingError {
+            compare_url: url,
+            message: "upcoming err",
+        });
+        return ScanOutput {
+            commits: Some(CommitStats::Available {
+                upcoming: None,
+                releases: Vec::new(),
+            }),
+            fresh_tag: None,
+            complete: true,
+        };
+    }
+    if !same_url || world.releases.is_empty() {
+        world.release_epoch += 1;
+        world.releases = make_releases(world.release_epoch, 3, false);
+    }
+    let url = compare_url_known.then(|| {
+        format!(
+            "https://github.com/o/r/compare/{}...main",
+            world.releases[0].tag
+        )
+    });
+    issues.push(TestIssue::UpcomingError {
+        compare_url: url,
+        message: "upcoming err",
+    });
+    ScanOutput {
+        commits: Some(CommitStats::Available {
+            upcoming: None,
+            releases: world.releases.clone(),
+        }),
+        fresh_tag: Some(world.releases[0].tag.clone()),
+        complete: true,
+    }
+}
+
 fn materialize_count_errors(
     world: &mut World,
     profile: Profile,
@@ -737,7 +796,7 @@ fn materialize_count_errors(
     issues: &mut Vec<TestIssue>,
 ) -> ScanOutput {
     let (failed_mask, same_tags, same_urls, with_upcoming_err) = opts;
-    if !same_tags {
+    if !same_tags || world.releases.is_empty() {
         world.release_epoch += 1;
         world.releases = make_releases(world.release_epoch, 4, false);
     }
@@ -979,10 +1038,16 @@ impl Oracle {
             .iter()
             .any(|i| is_view_hard_err(i, View::Reviews));
         let scan_hard_err = raw_issues.iter().any(is_scan_hard_err);
-        let mine_has_data = raw.prs.is_some()
-            || raw.queue.is_some()
-            || raw.merged.is_some()
-            || raw.commits.as_ref().is_some_and(CommitStats::is_available);
+        let fresh_shipments = match &raw.commits {
+            Some(CommitStats::Available { upcoming, releases }) => {
+                upcoming.is_some()
+                    || releases.iter().any(|release| release.count.is_some())
+                    || !scan_hard_err
+            }
+            Some(CommitStats::Unavailable) | None => false,
+        };
+        let mine_has_data =
+            raw.prs.is_some() || raw.queue.is_some() || raw.merged.is_some() || fresh_shipments;
         let reviews_has_data = raw.reviews.is_some() || raw.reviewed_merged.is_some();
 
         if due.includes(View::Mine) && mine_has_data {
@@ -1761,6 +1826,7 @@ fn witness_125_rate_limit_range_identity() {
             scan: ScanOutcome::UpcomingError {
                 compare_url_known: false,
                 same_url: true,
+                untagged: false,
             },
             ..Step::clean(View::Mine, true, false, 404)
         },
@@ -1807,6 +1873,55 @@ fn witness_unavailable_mine_age_note() {
         Profile::ShipmentsOnly,
         CacheMode::Cold,
         &with_seeded_tail(warm_prefix, 601),
+    );
+
+    let untagged_prefix = vec![
+        Step {
+            scan: ScanOutcome::Complete {
+                capped: false,
+                untagged: true,
+            },
+            ..Step::clean(View::Reviews, false, false, 701)
+        },
+        Step::clean(View::Mine, false, false, 702),
+        Step {
+            scan: ScanOutcome::UpcomingError {
+                compare_url_known: true,
+                same_url: true,
+                untagged: true,
+            },
+            ..Step::clean(View::Mine, false, false, 703)
+        },
+        Step::clean(View::Reviews, false, false, 704),
+    ];
+    run_trace(
+        "witness_unavail_mine_untagged_upcoming",
+        701,
+        Profile::ShipmentsOnly,
+        CacheMode::Cold,
+        &with_seeded_tail(untagged_prefix, 701),
+    );
+
+    let all_counts_failed_prefix = vec![
+        Step::clean(View::Reviews, false, false, 801),
+        Step::clean(View::Mine, false, false, 802),
+        Step {
+            scan: ScanOutcome::CountErrors {
+                failed_mask: 0b11,
+                same_tags: true,
+                same_urls: true,
+                with_upcoming_err: true,
+            },
+            ..Step::clean(View::Mine, false, false, 803)
+        },
+        Step::clean(View::Reviews, false, false, 804),
+    ];
+    run_trace(
+        "witness_unavail_mine_all_counts_failed",
+        801,
+        Profile::ShipmentsOnly,
+        CacheMode::Cold,
+        &with_seeded_tail(all_counts_failed_prefix, 801),
     );
 }
 
@@ -1896,4 +2011,96 @@ fn fake_client_cold_shipments_only_rest_failure_never_dates_mine() {
     assert_eq!(schedule.age_note(View::Mine, t2), None);
     assert_eq!(schedule.age_note(View::Reviews, t2), None);
     assert_eq!(schedule.shipments_at_mine_refresh(), None);
+}
+
+#[test]
+fn fake_client_untagged_shipments_only_upcoming_failure_keeps_earlier_mine_age() {
+    let cli = Cli::parse_from(["prowl", "--only", "shipments"]);
+    let reviews_body = r#"{"data":{"requested":{"issueCount":0,"nodes":[]},"reviewed":{"issueCount":0,"nodes":[]},"reviewedMerged":{"nodes":[]}}}"#;
+    let commits_body = r#"[{"author":{"login":"me"},"commit":{"message":"feat (#1)"}}]"#;
+    let commits_path = "GET /repos/o/r/commits?sha=main&author=me&per_page=100&page=1";
+    let (client, fake) = fake::client([
+        (
+            "GET /repos/o/r/releases?per_page=50&page=1".to_string(),
+            "[]".to_string(),
+        ),
+        (commits_path.to_string(), commits_body.to_string()),
+        ("POST /graphql".to_string(), reviews_body.to_string()),
+    ]);
+    // Second commits call (tick 3) fails with HTTP 500 while releases stays empty.
+    fake.set_response_on_call(
+        commits_path,
+        2,
+        500,
+        &[],
+        r#"{"message":"injected upcoming failure"}"#,
+    );
+
+    let repo = Repo {
+        owner: "o".into(),
+        name: "r".into(),
+    };
+    let source = FetchSource {
+        cli: &cli,
+        client: &client,
+        repo: &repo,
+        me: "me",
+    };
+    let mut default_branch = Some("main".to_string());
+    let mut unapplied_releases = None;
+    let mut schedule = Schedule::default();
+    let mut last_good = None;
+    let mut fetch_issues = Vec::new();
+    let start = timefmt::parse_ts(BASE_TS).expect("valid base timestamp");
+    let at = |mins: i64| start + chrono::TimeDelta::minutes(mins);
+
+    // Tick 1 (Reviews active): untagged repo upcoming succeeds -> Mine dated at t=0.
+    // Tick 2 (Mine active): shipments not due -> no fresh Mine data.
+    // Tick 3 (Mine active): shipments due, upcoming fails (Available { None, [] }) -> retains stale bucket, must not redate Mine.
+    // Tick 4 (Reviews active): Reviews-only tick -> Mine age stays anchored to t=0 ("updated 3m ago").
+    for (mins, active, expect_mine_updated) in [
+        (0, View::Reviews, true),
+        (1, View::Mine, false),
+        (2, View::Mine, false),
+        (3, View::Reviews, false),
+    ] {
+        let due = schedule
+            .admit(active, false, false, true)
+            .expect("tick admitted");
+        let outcome = fetch::fetch_scheduled_with_context_memo(
+            source,
+            FetchScratch {
+                default_branch: &mut default_branch,
+                unapplied_releases: &mut unapplied_releases,
+                memo: None,
+            },
+            due,
+        );
+        let facts = outcome.refresh_facts();
+        assert_eq!(facts.mine_data_updated, expect_mine_updated, "mins={mins}");
+        schedule.record(due, facts, at(mins));
+        let (sections, issues) = outcome
+            .merge(last_good.take(), std::mem::take(&mut fetch_issues), due)
+            .into_parts();
+        last_good = Some(sections);
+        fetch_issues = issues;
+    }
+
+    assert_eq!(
+        schedule.age_note(View::Mine, at(3)).as_deref(),
+        Some("updated 3m ago")
+    );
+    assert_eq!(schedule.shipments_at_mine_refresh(), Some(1));
+    assert!(matches!(
+        last_good.as_ref().and_then(|s| s.commits.as_ref()),
+        Some(CommitStats::Available {
+            upcoming: Some(bucket),
+            releases,
+        }) if bucket.count.mine == 1 && releases.is_empty()
+    ));
+    assert!(
+        fetch_issues
+            .iter()
+            .any(|i| i.line().starts_with("error: My Shipments upcoming stale:"))
+    );
 }
