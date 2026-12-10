@@ -12,8 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// Bump when the cached data model changes; older versions need explicit support.
-const VERSION: u32 = 19;
-const UNFILTERED_MERGED_VERSION: u32 = 18;
+const VERSION: u32 = 20;
 
 /// A loaded cache entry.
 #[derive(Deserialize)]
@@ -47,9 +46,6 @@ fn parse(bytes: &[u8], required: bool, sort_open: OpenSort) -> Option<Cached> {
     if !compatible(&cached, required) {
         return None;
     }
-    if cached.version == UNFILTERED_MERGED_VERSION {
-        cached.sections.merged = None;
-    }
     if let Some(rows) = &mut cached.sections.prs {
         prs::sort_rows(rows, sort_open);
     }
@@ -57,7 +53,7 @@ fn parse(bytes: &[u8], required: bool, sort_open: OpenSort) -> Option<Cached> {
 }
 
 fn compatible(cached: &Cached, required: bool) -> bool {
-    matches!(cached.version, VERSION | UNFILTERED_MERGED_VERSION) && cached.required == required
+    cached.version == VERSION && cached.required == required
 }
 
 /// Write the current sections to the cache (best-effort; failures are ignored).
@@ -193,35 +189,101 @@ mod tests {
     }
 
     #[test]
-    fn prior_cache_keeps_other_sections_but_discards_unfiltered_merged_rows() {
-        let sections = Sections {
-            merged: Some(Vec::new()),
-            reviewed_merged: Some(Vec::new()),
-            ..Sections::EMPTY
-        };
-        let encoded = serde_json::to_vec(&CacheRef {
-            version: UNFILTERED_MERGED_VERSION,
-            required: false,
-            saved_at: "12:00:00",
-            sections: &sections,
-        })
-        .unwrap();
-        let cached = parse(&encoded, false, OpenSort::Updated).unwrap();
-        assert!(cached.sections.merged.is_none());
-        assert_eq!(cached.sections.reviewed_merged, sections.reviewed_merged);
+    fn older_cache_versions_are_invalidated() {
+        for version in [17, 18, 19] {
+            let encoded = serde_json::to_vec(&CacheRef {
+                version,
+                required: false,
+                saved_at: "12:00:00",
+                sections: &Sections::EMPTY,
+            })
+            .unwrap();
+            for &sort in <OpenSort as clap::ValueEnum>::value_variants() {
+                assert!(parse(&encoded, false, sort).is_none(), "version {version}");
+            }
+        }
     }
 
     #[test]
-    fn older_cache_versions_are_invalidated() {
-        let encoded = serde_json::to_vec(&CacheRef {
-            version: UNFILTERED_MERGED_VERSION - 1,
-            required: false,
-            saved_at: "12:00:00",
-            sections: &Sections::EMPTY,
-        })
-        .unwrap();
-        for &sort in <OpenSort as clap::ValueEnum>::value_variants() {
-            assert!(parse(&encoded, false, sort).is_none());
+    fn cached_release_status_and_commit_stats_variants_round_trip() {
+        let merged = vec![
+            crate::merged::MergedRow {
+                number: 1,
+                title: "shipped".into(),
+                branch: "b/1".into(),
+                url: "https://example.com/pull/1".into(),
+                release: crate::merged::ReleaseStatus::Shipped(crate::commits::ReleaseRef {
+                    tag: "v1.0.0".into(),
+                    url: "https://example.com/releases/tag/v1.0.0".into(),
+                }),
+                merged_at: Some("2026-06-19T00:00:00Z".into()),
+            },
+            crate::merged::MergedRow {
+                number: 2,
+                title: "unshipped".into(),
+                branch: "b/2".into(),
+                url: "https://example.com/pull/2".into(),
+                release: crate::merged::ReleaseStatus::Unshipped,
+                merged_at: Some("2026-06-18T00:00:00Z".into()),
+            },
+            crate::merged::MergedRow {
+                number: 3,
+                title: "unknown".into(),
+                branch: "b/3".into(),
+                url: "https://example.com/pull/3".into(),
+                release: crate::merged::ReleaseStatus::Unknown,
+                merged_at: Some("2026-06-17T00:00:00Z".into()),
+            },
+        ];
+
+        for commits in [
+            Some(crate::commits::CommitStats::Unavailable),
+            Some(crate::commits::CommitStats::Available {
+                upcoming: Some(crate::commits::Bucket {
+                    count: crate::commits::Count {
+                        mine: 3,
+                        capped: false,
+                    },
+                    url: "https://example.com/compare/v1.0.0...main".into(),
+                }),
+                releases: vec![
+                    crate::commits::Release {
+                        tag: "v1.0.0".into(),
+                        count: Some(crate::commits::Count {
+                            mine: 5,
+                            capped: true,
+                        }),
+                        url: "https://example.com/releases/tag/v1.0.0".into(),
+                        published_at: Some("2026-06-10T00:00:00Z".into()),
+                    },
+                    crate::commits::Release {
+                        tag: "v0.9.0".into(),
+                        count: None,
+                        url: "https://example.com/releases/tag/v0.9.0".into(),
+                        published_at: None,
+                    },
+                ],
+            }),
+            Some(crate::commits::CommitStats::Available {
+                upcoming: None,
+                releases: Vec::new(),
+            }),
+        ] {
+            let sections = Sections {
+                merged: Some(merged.clone()),
+                commits,
+                ..Sections::EMPTY
+            };
+            let encoded = serde_json::to_vec(&CacheRef {
+                version: VERSION,
+                required: false,
+                saved_at: "12:00:00",
+                sections: &sections,
+            })
+            .unwrap();
+            let cached = parse(&encoded, false, OpenSort::Updated).unwrap();
+            assert_eq!(cached.sections.merged, sections.merged);
+            assert_eq!(cached.sections.commits, sections.commits);
         }
     }
 

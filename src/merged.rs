@@ -10,16 +10,30 @@ use std::collections::HashSet;
 use uncurses::style::Style;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ReleaseStatus {
+    Shipped(ReleaseRef),
+    Unshipped,
+    Unknown,
+}
+
+impl ReleaseStatus {
+    pub fn shipped(&self) -> Option<&ReleaseRef> {
+        match self {
+            Self::Shipped(release) => Some(release),
+            Self::Unshipped | Self::Unknown => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MergedRow {
     pub number: i64,
     pub title: String,
     #[serde(default)]
     pub branch: String,
     pub url: String,
-    /// The release that shipped this PR, if known.
-    pub release: Option<ReleaseRef>,
-    #[serde(default)]
-    pub release_unknown: bool,
+    /// The release status for this PR.
+    pub release: ReleaseStatus,
     pub merged_at: Option<String>,
 }
 
@@ -29,13 +43,16 @@ pub fn build_rows(nodes: Vec<MergedNode>, limit: usize, releases: &ReleaseMap) -
     let mut rows: Vec<MergedRow> = nodes
         .into_iter()
         .map(|n| {
-            let release = releases.get(&n.number).cloned();
+            let release = match releases.get(&n.number).cloned() {
+                Some(release) => ReleaseStatus::Shipped(release),
+                None if releases.is_complete() => ReleaseStatus::Unshipped,
+                None => ReleaseStatus::Unknown,
+            };
             MergedRow {
                 number: n.number,
                 title: n.title,
                 branch: n.head_ref_name.unwrap_or_default(),
                 url: n.url,
-                release_unknown: release.is_none() && !releases.is_complete(),
                 release,
                 merged_at: n.merged_at,
             }
@@ -62,9 +79,9 @@ pub fn to_table(
     for r in rows {
         // An unknown release lookup must not look like a confirmed unshipped PR.
         let release = match &r.release {
-            Some(rr) => Cell::link(rr.tag.clone(), rr.url.clone()),
-            None if r.release_unknown => Cell::styled("?".to_string(), dim),
-            None => Cell::styled("\u{2014}".to_string(), dim),
+            ReleaseStatus::Shipped(rr) => Cell::link(rr.tag.clone(), rr.url.clone()),
+            ReleaseStatus::Unshipped => Cell::styled("\u{2014}".to_string(), dim),
+            ReleaseStatus::Unknown => Cell::styled("?".to_string(), dim),
         };
         table.push(
             [
@@ -148,8 +165,8 @@ mod tests {
         );
         // #2 shipped in v1.2.0; #1 hasn't shipped yet.
         assert_eq!(rows[0].number, 2);
-        assert_eq!(rows[0].release.as_ref().unwrap().tag, "v1.2.0");
-        assert!(rows[1].release.is_none());
+        assert_eq!(rows[0].release.shipped().unwrap().tag, "v1.2.0");
+        assert_eq!(rows[1].release, ReleaseStatus::Unshipped);
     }
 
     #[test]
@@ -159,7 +176,7 @@ mod tests {
             10,
             &ReleaseMap::incomplete(),
         );
-        assert!(rows[0].release_unknown);
+        assert_eq!(rows[0].release, ReleaseStatus::Unknown);
         assert_eq!(
             to_table(&rows, true, &HashSet::new(), false).rows[0][4].text,
             "?"

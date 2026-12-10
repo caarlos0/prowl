@@ -162,27 +162,62 @@ impl FetchScope {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShipmentFailure {
+    Scan,
+    ReleaseCount { tag: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FetchErrorTarget {
+    Mine,
+    Queue,
+    Merged,
+    Upcoming { compare_url: Option<String> },
+    Shipments(ShipmentFailure),
+    ReleaseMetadata,
+    Reviews,
+    ReviewedMerged,
+}
+
+impl FetchErrorTarget {
+    fn scope(&self) -> FetchScope {
+        match self {
+            Self::Mine => FetchScope::Mine,
+            Self::Queue => FetchScope::Queue,
+            Self::Merged => FetchScope::Merged,
+            Self::Upcoming { .. } => FetchScope::Upcoming,
+            Self::Shipments(_) => FetchScope::Shipments,
+            Self::ReleaseMetadata => FetchScope::ReleaseMetadata,
+            Self::Reviews => FetchScope::Reviews,
+            Self::ReviewedMerged => FetchScope::ReviewedMerged,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FetchIssueKind {
+    Warning(FetchScope),
+    Error {
+        stale: bool,
+        target: FetchErrorTarget,
+    },
+}
+
 #[derive(Debug)]
 struct FetchIssue {
-    scope: FetchScope,
+    kind: FetchIssueKind,
     message: String,
-    stale: bool,
-    warning: bool,
-    /// The release tag whose count failed (a `Shipments` issue).
-    release: Option<String>,
-    /// The compare URL the failed upcoming count would have linked to.
-    upcoming_url: Option<String>,
 }
 
 impl FetchIssue {
-    fn new(scope: FetchScope, error: &anyhow::Error) -> Self {
+    fn new(target: FetchErrorTarget, error: &anyhow::Error) -> Self {
         Self {
-            scope,
+            kind: FetchIssueKind::Error {
+                stale: false,
+                target,
+            },
             message: short_error(error).replace(['\n', '\r'], " "),
-            stale: false,
-            warning: false,
-            release: None,
-            upcoming_url: None,
         }
     }
 
@@ -195,29 +230,51 @@ impl FetchIssue {
             }
         }
         Self {
-            scope,
+            kind: FetchIssueKind::Warning(scope),
             message: messages.join("; "),
-            stale: false,
-            warning: true,
-            release: None,
-            upcoming_url: None,
         }
     }
 
-    fn line(&self) -> String {
-        if self.warning {
-            return format!(
-                "warning: {} partial data: {}",
-                self.scope.label(),
-                self.message
-            );
+    fn scope(&self) -> FetchScope {
+        match &self.kind {
+            FetchIssueKind::Warning(scope) => *scope,
+            FetchIssueKind::Error { target, .. } => target.scope(),
         }
-        format!(
-            "error: {} {}: {}",
-            self.scope.label(),
-            if self.stale { "stale" } else { "unavailable" },
-            self.message
-        )
+    }
+
+    fn warning_scope(&self) -> Option<FetchScope> {
+        match self.kind {
+            FetchIssueKind::Warning(scope) => Some(scope),
+            FetchIssueKind::Error { .. } => None,
+        }
+    }
+
+    fn is_error(&self) -> bool {
+        matches!(self.kind, FetchIssueKind::Error { .. })
+    }
+
+    #[cfg(test)]
+    fn is_warning(&self) -> bool {
+        matches!(self.kind, FetchIssueKind::Warning(_))
+    }
+
+    #[cfg(test)]
+    fn is_stale(&self) -> bool {
+        matches!(self.kind, FetchIssueKind::Error { stale: true, .. })
+    }
+
+    fn line(&self) -> String {
+        match &self.kind {
+            FetchIssueKind::Warning(scope) => {
+                format!("warning: {} partial data: {}", scope.label(), self.message)
+            }
+            FetchIssueKind::Error { stale, target } => format!(
+                "error: {} {}: {}",
+                target.scope().label(),
+                if *stale { "stale" } else { "unavailable" },
+                self.message
+            ),
+        }
     }
 }
 
@@ -262,13 +319,12 @@ impl FetchOutcome {
     fn warnings(&self) -> Vec<FetchScope> {
         self.issues
             .iter()
-            .filter(|issue| issue.warning)
-            .map(|issue| issue.scope)
+            .filter_map(FetchIssue::warning_scope)
             .collect()
     }
 
     fn has_errors(&self) -> bool {
-        self.issues.iter().any(|issue| !issue.warning)
+        self.issues.iter().any(FetchIssue::is_error)
     }
 
     fn has_fresh_mine_data(&self) -> bool {
@@ -279,100 +335,93 @@ impl FetchOutcome {
                 .sections
                 .commits
                 .as_ref()
-                .is_some_and(|stats| stats.available)
+                .is_some_and(commits::CommitStats::is_available)
     }
 
     fn reconcile(mut self, previous: Option<Sections>) -> Self {
         let mut previous = previous.unwrap_or(Sections::EMPTY);
         for issue in &mut self.issues {
-            if issue.warning {
+            let FetchIssueKind::Error { stale, target } = &mut issue.kind else {
                 continue;
-            }
-            match issue.scope {
-                FetchScope::Mine => {
-                    retain(&mut self.sections.prs, &mut previous.prs, issue);
+            };
+            match target {
+                FetchErrorTarget::Mine => {
+                    retain(&mut self.sections.prs, &mut previous.prs, stale);
                 }
-                FetchScope::Queue => {
-                    retain(&mut self.sections.queue, &mut previous.queue, issue);
-                    if issue.stale {
+                FetchErrorTarget::Queue => {
+                    retain(&mut self.sections.queue, &mut previous.queue, stale);
+                    if *stale {
                         self.sections.queue_next_eta = previous.queue_next_eta.take();
                     }
                 }
-                FetchScope::Merged => {
-                    retain(&mut self.sections.merged, &mut previous.merged, issue);
+                FetchErrorTarget::Merged => {
+                    retain(&mut self.sections.merged, &mut previous.merged, stale);
                 }
-                FetchScope::Shipments => {
-                    if let Some(stats) = self
-                        .sections
-                        .commits
-                        .as_mut()
-                        .filter(|stats| stats.available)
+                FetchErrorTarget::Shipments(failure) => {
+                    if let Some(commits::CommitStats::Available { releases, .. }) =
+                        self.sections.commits.as_mut()
                     {
-                        let tag = issue.release.as_deref();
-                        issue.stale = tag.is_some_and(|tag| {
-                            retain_release_count(stats, previous.commits.as_ref(), tag)
-                        });
+                        *stale = match failure {
+                            ShipmentFailure::ReleaseCount { tag } => {
+                                retain_release_count(releases, previous.commits.as_ref(), tag)
+                            }
+                            ShipmentFailure::Scan => false,
+                        };
                     } else if previous
                         .commits
                         .as_ref()
-                        .is_some_and(|stats| stats.available)
+                        .is_some_and(commits::CommitStats::is_available)
                     {
                         self.sections.commits = previous.commits.take();
-                        issue.stale = self.sections.commits.as_ref().is_some_and(|stats| {
-                            stats.upcoming.is_some()
-                                || stats.releases.iter().any(|release| release.count.is_some())
-                        });
+                        *stale = matches!(
+                            &self.sections.commits,
+                            Some(commits::CommitStats::Available { upcoming, releases })
+                                if upcoming.is_some()
+                                    || releases.iter().any(|release| release.count.is_some())
+                        );
                     }
                 }
-                FetchScope::Upcoming => {
-                    if let Some(stats) = self.sections.commits.as_mut() {
-                        stats.upcoming = None;
-                        let kept = previous
-                            .commits
-                            .as_ref()
-                            .filter(|previous| stats.available && previous.available)
-                            .and_then(|previous| previous.upcoming.as_ref())
-                            .filter(|bucket| issue.upcoming_url.as_ref() == Some(&bucket.url));
-                        if let Some(bucket) = kept {
-                            stats.upcoming = Some(bucket.clone());
-                            issue.stale = true;
-                        }
-                    } else if let Some(mut stats) = previous.commits.take()
-                        && stats.available
-                    {
-                        stats.upcoming = None;
-                        self.sections.commits = Some(stats);
-                    }
+                FetchErrorTarget::Upcoming { compare_url } => {
+                    reconcile_upcoming(
+                        &mut self.sections.commits,
+                        &mut previous.commits,
+                        compare_url.as_deref(),
+                        stale,
+                    );
                 }
-                FetchScope::ReleaseMetadata => {
+                FetchErrorTarget::ReleaseMetadata => {
                     let releases: std::collections::HashMap<_, _> = previous
                         .merged
                         .iter()
                         .flatten()
-                        .filter_map(|row| row.release.as_ref().map(|release| (row.number, release)))
+                        .filter_map(|row| {
+                            row.release.shipped().map(|release| (row.number, release))
+                        })
                         .collect();
-                    issue.stale |= !releases.is_empty();
+                    *stale |= !releases.is_empty();
                     if let Some(rows) = &mut self.sections.merged {
                         for row in rows {
-                            if row.release.is_none() {
-                                row.release =
-                                    releases.get(&row.number).map(|release| (*release).clone());
-                                row.release_unknown = row.release.is_none();
+                            if !matches!(row.release, merged::ReleaseStatus::Shipped(_)) {
+                                row.release = releases
+                                    .get(&row.number)
+                                    .map_or(merged::ReleaseStatus::Unknown, |release| {
+                                        merged::ReleaseStatus::Shipped((*release).clone())
+                                    });
                             }
                         }
                     }
                 }
-                FetchScope::Reviews => {
-                    retain(&mut self.sections.reviews, &mut previous.reviews, issue);
-                    if issue.stale {
+                FetchErrorTarget::Reviews => {
+                    retain(&mut self.sections.reviews, &mut previous.reviews, stale);
+                    if *stale {
                         self.sections.reviews_total = previous.reviews_total.take();
                     }
                 }
-                FetchScope::ReviewedMerged => {
+                FetchErrorTarget::ReviewedMerged => {
                     retain(
                         &mut self.sections.reviewed_merged,
                         &mut previous.reviewed_merged,
-                        issue,
+                        stale,
                     );
                 }
             }
@@ -396,13 +445,12 @@ impl FetchOutcome {
                 .merged
                 .iter()
                 .flatten()
-                .filter_map(|row| row.release.as_ref().map(|release| (row.number, release)))
+                .filter_map(|row| row.release.shipped().map(|release| (row.number, release)))
                 .collect();
             if let Some(rows) = &mut self.sections.merged {
                 for row in rows {
                     if let Some(release) = releases.get(&row.number) {
-                        row.release = Some((*release).clone());
-                        row.release_unknown = false;
+                        row.release = merged::ReleaseStatus::Shipped((*release).clone());
                     }
                 }
             }
@@ -422,13 +470,13 @@ impl FetchOutcome {
         merged
             .issues
             .extend(previous_issues.into_iter().filter(|issue| {
-                !due.includes(issue.scope.view())
-                    || (!due.shipments && issue.scope.is_shipment_scan())
+                let scope = issue.scope();
+                !due.includes(scope.view()) || (!due.shipments && scope.is_shipment_scan())
             }));
         // Keep the fetch order (Mine before Reviews) on every refresh.
         merged
             .issues
-            .sort_by_key(|issue| issue.scope.view() == View::Reviews);
+            .sort_by_key(|issue| issue.scope().view() == View::Reviews);
         merged
     }
 }
@@ -538,9 +586,10 @@ impl Schedule {
         });
         let succeeded = |view| {
             due.includes(view)
-                && !issues
-                    .iter()
-                    .any(|i| !i.warning && i.scope.view() == view && !i.scope.is_shipment_scan())
+                && !issues.iter().any(|i| {
+                    let scope = i.scope();
+                    i.is_error() && scope.view() == view && !scope.is_shipment_scan()
+                })
         };
         if due.mine && mine_data_updated {
             self.mine_data = fetched;
@@ -558,7 +607,7 @@ impl Schedule {
             && shipment_scan
             && !issues
                 .iter()
-                .any(|i| !i.warning && i.scope.is_shipment_scan())
+                .any(|i| i.is_error() && i.scope().is_shipment_scan())
         {
             self.shipments = fetched;
             self.shipments_at_mine_refresh = Some(self.mine_refreshes);
@@ -603,8 +652,10 @@ fn track_changes(
     sections: &Sections,
     issues: &[FetchIssue],
 ) -> (Changes, bool) {
-    let open_issue = issues.iter().any(|issue| issue.scope == FetchScope::Mine);
-    let merged_issue = issues.iter().any(|issue| issue.scope == FetchScope::Merged);
+    let open_issue = issues.iter().any(|issue| issue.scope() == FetchScope::Mine);
+    let merged_issue = issues
+        .iter()
+        .any(|issue| issue.scope() == FetchScope::Merged);
     let mut tracker = Tracker::build(sections.prs.as_deref(), sections.merged.as_deref());
     tracker.preserve_untrusted(prev.as_ref(), open_issue, merged_issue);
     let changes = Tracker::advance(prev, tracker);
@@ -615,30 +666,61 @@ fn track_changes(
     (changes, ring)
 }
 
+fn reconcile_upcoming(
+    current: &mut Option<commits::CommitStats>,
+    previous: &mut Option<commits::CommitStats>,
+    compare_url: Option<&str>,
+    stale: &mut bool,
+) {
+    if let Some(commits::CommitStats::Available { upcoming, .. }) = current.as_mut() {
+        *upcoming = None;
+        let kept = previous.as_ref().and_then(|previous| match previous {
+            commits::CommitStats::Available {
+                upcoming: Some(bucket),
+                ..
+            } if compare_url == Some(bucket.url.as_str()) => Some(bucket),
+            _ => None,
+        });
+        if let Some(bucket) = kept {
+            *upcoming = Some(bucket.clone());
+            *stale = true;
+        }
+    } else if current.is_none()
+        && let Some(commits::CommitStats::Available { releases, .. }) = previous.take()
+    {
+        *current = Some(commits::CommitStats::Available {
+            upcoming: None,
+            releases,
+        });
+    }
+}
+
 /// Fills the uncounted release `tag` from the previous stats. Counts are reused
 /// only when both scans show the same releases in the same order, so a changed
 /// `--include-pre-releases` or a new release never reuses a stale range.
 fn retain_release_count(
-    fresh: &mut commits::CommitStats,
+    fresh_releases: &mut [commits::Release],
     previous: Option<&commits::CommitStats>,
     tag: &str,
 ) -> bool {
-    let Some(previous) = previous.filter(|previous| previous.available) else {
+    let Some(commits::CommitStats::Available {
+        releases: previous_releases,
+        ..
+    }) = previous
+    else {
         return false;
     };
-    let same_tags = fresh.releases.len() == previous.releases.len()
-        && fresh
-            .releases
+    let same_tags = fresh_releases.len() == previous_releases.len()
+        && fresh_releases
             .iter()
-            .zip(&previous.releases)
+            .zip(previous_releases)
             .all(|(fresh, previous)| fresh.tag == previous.tag);
     if !same_tags {
         return false;
     }
-    let Some((release, old)) = fresh
-        .releases
+    let Some((release, old)) = fresh_releases
         .iter_mut()
-        .zip(&previous.releases)
+        .zip(previous_releases)
         .find(|(release, _)| release.tag == tag && release.count.is_none())
     else {
         return false;
@@ -650,15 +732,15 @@ fn retain_release_count(
     true
 }
 
-fn retain<T>(fresh: &mut Option<T>, previous: &mut Option<T>, issue: &mut FetchIssue) {
+fn retain<T>(fresh: &mut Option<T>, previous: &mut Option<T>, stale: &mut bool) {
     if let Some(data) = previous.take() {
         *fresh = Some(data);
-        issue.stale = true;
+        *stale = true;
     }
 }
 
 fn graphql_section<T, U>(
-    scope: FetchScope,
+    target: FetchErrorTarget,
     result: Result<model::GraphqlData<T>>,
     map: impl FnOnce(T) -> U,
     issues: &mut Vec<FetchIssue>,
@@ -666,12 +748,12 @@ fn graphql_section<T, U>(
     match result {
         Ok(response) => {
             if !response.errors.is_empty() {
-                issues.push(FetchIssue::partial(scope, &response.errors));
+                issues.push(FetchIssue::partial(target.scope(), &response.errors));
             }
             Some(map(response.data))
         }
         Err(error) => {
-            issues.push(FetchIssue::new(scope, &error));
+            issues.push(FetchIssue::new(target, &error));
             None
         }
     }
@@ -729,11 +811,11 @@ fn fetch_merged_release_map(
         .collect();
     match commits::fetch_release_map(client, repo, me, cli.include_pre_releases, &prs) {
         Ok((map, errors)) => {
-            release_errors(errors, issues, FetchScope::ReleaseMetadata, false);
+            release_errors(errors, issues, false, false);
             map
         }
         Err(error) => {
-            issues.push(FetchIssue::new(FetchScope::ReleaseMetadata, &error));
+            issues.push(FetchIssue::new(FetchErrorTarget::ReleaseMetadata, &error));
             commits::ReleaseMap::incomplete()
         }
     }
@@ -807,11 +889,17 @@ fn fetch_scheduled_with_context_memo(
         set_upcoming_url(&mut issues, repo, stats, branch);
     }
     if let Some(error) = &branch_error {
-        if commit_stats.as_ref().is_some_and(|stats| stats.available) {
-            issues.push(FetchIssue::new(FetchScope::Upcoming, error));
+        if commit_stats
+            .as_ref()
+            .is_some_and(commits::CommitStats::is_available)
+        {
+            issues.push(FetchIssue::new(
+                FetchErrorTarget::Upcoming { compare_url: None },
+                error,
+            ));
         }
         if merged_due {
-            issues.push(FetchIssue::new(FetchScope::Merged, error));
+            issues.push(FetchIssue::new(FetchErrorTarget::Merged, error));
         }
     }
 
@@ -843,39 +931,15 @@ fn fetch_scheduled_with_context_memo(
         shipment_scan = true;
         release_map = fetch_merged_release_map(cli, client, repo, me, nodes, &mut issues);
     }
-    let saved = unapplied_releases.take();
-    let merged = if let Some(nodes) = merged_nodes {
-        if !shipment_scan {
-            if let Some(map) = saved {
-                release_map = map;
-            }
-        } else if !release_map.is_complete()
-            && let Some(mut map) = saved
-        {
-            let used = nodes.iter().any(|node| map.get(&node.number).is_some());
-            map.extend(release_map);
-            release_map = map;
-            if used {
-                for issue in &mut issues {
-                    issue.stale |= issue.scope == FetchScope::ReleaseMetadata;
-                }
-            }
-        }
-        Some(merged::build_rows(nodes, cli.merged_limit, &release_map))
-    } else {
-        if shipment_scan && cli.show_merged() {
-            if !release_map.is_complete()
-                && let Some(mut map) = saved
-            {
-                map.extend(release_map);
-                release_map = map;
-            }
-            *unapplied_releases = Some(release_map);
-        } else {
-            *unapplied_releases = saved;
-        }
-        None
-    };
+    let merged = apply_merged_releases(
+        merged_nodes,
+        release_map,
+        unapplied_releases,
+        shipment_scan,
+        cli.show_merged(),
+        cli.merged_limit,
+        &mut issues,
+    );
     FetchOutcome {
         sections: Sections {
             merged,
@@ -889,6 +953,56 @@ fn fetch_scheduled_with_context_memo(
         },
         issues,
         shipment_scan,
+    }
+}
+
+fn apply_merged_releases(
+    merged_nodes: Option<Vec<model::MergedNode>>,
+    mut release_map: commits::ReleaseMap,
+    unapplied_releases: &mut Option<commits::ReleaseMap>,
+    shipment_scan: bool,
+    show_merged: bool,
+    merged_limit: usize,
+    issues: &mut [FetchIssue],
+) -> Option<Vec<merged::MergedRow>> {
+    let saved = unapplied_releases.take();
+    if let Some(nodes) = merged_nodes {
+        if !shipment_scan {
+            if let Some(map) = saved {
+                release_map = map;
+            }
+        } else if !release_map.is_complete()
+            && let Some(mut map) = saved
+        {
+            let used = nodes.iter().any(|node| map.get(&node.number).is_some());
+            map.extend(release_map);
+            release_map = map;
+            if used {
+                for issue in issues {
+                    if let FetchIssueKind::Error {
+                        stale,
+                        target: FetchErrorTarget::ReleaseMetadata,
+                    } = &mut issue.kind
+                    {
+                        *stale = true;
+                    }
+                }
+            }
+        }
+        Some(merged::build_rows(nodes, merged_limit, &release_map))
+    } else {
+        if shipment_scan && show_merged {
+            if !release_map.is_complete()
+                && let Some(mut map) = saved
+            {
+                map.extend(release_map);
+                release_map = map;
+            }
+            *unapplied_releases = Some(release_map);
+        } else {
+            *unapplied_releases = saved;
+        }
+        None
     }
 }
 
@@ -1003,7 +1117,7 @@ fn map_mine_section_results(
 ) -> FetchedMineSections {
     let queue = fetched.queue.and_then(|result| {
         graphql_section(
-            FetchScope::Queue,
+            FetchErrorTarget::Queue,
             result,
             |(nodes, eta)| (queue::build_rows(nodes, me), eta),
             issues,
@@ -1011,7 +1125,7 @@ fn map_mine_section_results(
     });
     let prs = fetched.mine.and_then(|result| {
         graphql_section(
-            FetchScope::Mine,
+            FetchErrorTarget::Mine,
             result,
             |nodes| {
                 let rows = prs::build_rows(nodes, cli.sort_open);
@@ -1024,9 +1138,9 @@ fn map_mine_section_results(
             issues,
         )
     });
-    let merged_nodes = fetched
-        .merged
-        .and_then(|result| graphql_section(FetchScope::Merged, result, |nodes| nodes, issues));
+    let merged_nodes = fetched.merged.and_then(|result| {
+        graphql_section(FetchErrorTarget::Merged, result, |nodes| nodes, issues)
+    });
     let (queue, eta) = queue.map_or((None, None), |(rows, eta)| (Some(rows), eta));
     FetchedMineSections {
         prs,
@@ -1042,13 +1156,13 @@ fn failed_mine_sections(
     issues: &mut Vec<FetchIssue>,
 ) -> FetchedMineSections {
     if sections.queue {
-        issues.push(FetchIssue::new(FetchScope::Queue, error));
+        issues.push(FetchIssue::new(FetchErrorTarget::Queue, error));
     }
     if sections.mine {
-        issues.push(FetchIssue::new(FetchScope::Mine, error));
+        issues.push(FetchIssue::new(FetchErrorTarget::Mine, error));
     }
     if sections.merged.is_some() {
-        issues.push(FetchIssue::new(FetchScope::Merged, error));
+        issues.push(FetchIssue::new(FetchErrorTarget::Merged, error));
     }
     FetchedMineSections::default()
 }
@@ -1089,13 +1203,16 @@ fn fetch_release_data(
     if due.mine && due.shipments && cli.show_shipments() {
         match commits::fetch(client, repo, me, default_branch, cli.include_pre_releases) {
             Ok((stats, release_map, errors)) => {
-                release_errors(errors, issues, FetchScope::Shipments, cli.show_merged());
+                release_errors(errors, issues, true, cli.show_merged());
                 (Some(stats), release_map)
             }
             Err(error) => {
-                issues.push(FetchIssue::new(FetchScope::Shipments, &error));
+                issues.push(FetchIssue::new(
+                    FetchErrorTarget::Shipments(ShipmentFailure::Scan),
+                    &error,
+                ));
                 if cli.show_merged() {
-                    issues.push(FetchIssue::new(FetchScope::ReleaseMetadata, &error));
+                    issues.push(FetchIssue::new(FetchErrorTarget::ReleaseMetadata, &error));
                 }
                 (
                     Some(commits::CommitStats::unavailable()),
@@ -1116,11 +1233,20 @@ fn set_upcoming_url(
     stats: &commits::CommitStats,
     branch: &str,
 ) {
-    let latest = stats.releases.first().map(|release| release.tag.as_str());
+    let latest = match stats {
+        commits::CommitStats::Available { releases, .. } => {
+            releases.first().map(|release| release.tag.as_str())
+        }
+        commits::CommitStats::Unavailable => None,
+    };
     let url = commits::upcoming_url(repo, latest, branch);
     for issue in issues {
-        if issue.scope == FetchScope::Upcoming {
-            issue.upcoming_url = Some(url.clone());
+        if let FetchIssueKind::Error {
+            target: FetchErrorTarget::Upcoming { compare_url },
+            ..
+        } = &mut issue.kind
+        {
+            *compare_url = Some(url.clone());
         }
     }
 }
@@ -1128,25 +1254,43 @@ fn set_upcoming_url(
 fn release_errors(
     errors: Vec<commits::FetchError>,
     issues: &mut Vec<FetchIssue>,
-    scope: FetchScope,
+    shipments: bool,
     report_metadata: bool,
 ) {
     let mut metadata_issue = None;
     for error in errors {
         match error {
             commits::FetchError::Upcoming(error) => {
-                issues.push(FetchIssue::new(FetchScope::Upcoming, &error));
+                issues.push(FetchIssue::new(
+                    FetchErrorTarget::Upcoming { compare_url: None },
+                    &error,
+                ));
             }
             commits::FetchError::Release { tag, error } => {
-                let mut issue = FetchIssue::new(scope, &error);
+                let mut issue = if shipments {
+                    FetchIssue::new(
+                        FetchErrorTarget::Shipments(ShipmentFailure::ReleaseCount {
+                            tag: tag.clone(),
+                        }),
+                        &error,
+                    )
+                } else {
+                    let mut issue = FetchIssue::new(FetchErrorTarget::ReleaseMetadata, &error);
+                    issue.kind = FetchIssueKind::Error {
+                        stale: true,
+                        target: FetchErrorTarget::ReleaseMetadata,
+                    };
+                    issue
+                };
                 issue.message = format!("{tag}: {}", issue.message);
-                issue.release = Some(tag.clone());
-                issue.stale = scope == FetchScope::ReleaseMetadata;
                 if report_metadata {
                     metadata_issue.get_or_insert_with(|| {
-                        let mut issue = FetchIssue::new(FetchScope::ReleaseMetadata, &error);
+                        let mut issue = FetchIssue::new(FetchErrorTarget::ReleaseMetadata, &error);
                         issue.message = format!("{tag}: {}", issue.message);
-                        issue.stale = true;
+                        issue.kind = FetchIssueKind::Error {
+                            stale: true,
+                            target: FetchErrorTarget::ReleaseMetadata,
+                        };
                         issue
                     });
                 }
@@ -1191,7 +1335,7 @@ fn map_reviews_and_merged(
     issues: &mut Vec<FetchIssue>,
 ) -> FetchedReviewSections {
     let reviews = graphql_section(
-        FetchScope::Reviews,
+        FetchErrorTarget::Reviews,
         fetched.reviews,
         |data| {
             let total = data.is_capped().then(|| data.total_count());
@@ -1208,7 +1352,7 @@ fn map_reviews_and_merged(
     let (reviews, reviews_total) =
         reviews.map_or((None, None), |(rows, total)| (Some(rows), total));
     let reviewed_merged = graphql_section(
-        FetchScope::ReviewedMerged,
+        FetchErrorTarget::ReviewedMerged,
         fetched.reviewed_merged,
         |nodes| reviews::build_merged_rows(nodes, cli.merged_limit),
         issues,
@@ -1224,8 +1368,8 @@ fn failed_review_sections(
     error: &anyhow::Error,
     issues: &mut Vec<FetchIssue>,
 ) -> FetchedReviewSections {
-    issues.push(FetchIssue::new(FetchScope::Reviews, error));
-    issues.push(FetchIssue::new(FetchScope::ReviewedMerged, error));
+    issues.push(FetchIssue::new(FetchErrorTarget::Reviews, error));
+    issues.push(FetchIssue::new(FetchErrorTarget::ReviewedMerged, error));
     FetchedReviewSections::default()
 }
 
@@ -1645,7 +1789,11 @@ fn height_bound(s: &Sections, ui: &Ui) -> u16 {
             n += s.queue.as_ref().map_or(0, |r| r.len() + 3);
             n += s.merged.as_ref().map_or(0, |r| r.len() + 3);
             // Header + one label row per bucket (upcoming + each release).
-            n += s.commits.as_ref().map_or(0, |c| c.releases.len() + 4);
+            n += match &s.commits {
+                None => 0,
+                Some(commits::CommitStats::Unavailable) => 4,
+                Some(commits::CommitStats::Available { releases, .. }) => releases.len() + 4,
+            };
         }
         View::Reviews => {
             n += s.reviews.as_ref().map_or(0, |r| r.len() + 3);
@@ -2184,28 +2332,22 @@ fn paint_commits(
     top: u16,
     row_positions: &mut Vec<u16>,
 ) -> (u16, Option<u16>) {
-    if !stats.available {
+    let commits::CommitStats::Available { upcoming, releases } = stats else {
         // The shipments rows lead with a 2-column gutter, not a table's marker
         // and glyph cells, so the placeholder follows that instead.
         return (
             render::paint_dim_at(s, "Commit stats unavailable.", 2, top),
             None,
         );
-    }
+    };
     let count = |c: &commits::Count| format!("{}{}", c.mine, if c.capped { "+" } else { "" });
 
     // Total commits by me across everything shown (upcoming + the releases); a
     // `+` if any bucket hit the compare API's window and is a lower bound.
-    let (total, capped) = stats
-        .upcoming
+    let (total, capped) = upcoming
         .iter()
         .map(|b| &b.count)
-        .chain(
-            stats
-                .releases
-                .iter()
-                .filter_map(|release| release.count.as_ref()),
-        )
+        .chain(releases.iter().filter_map(|release| release.count.as_ref()))
         .fold((0usize, false), |(n, capped), c| {
             (n + c.mine, capped || c.capped)
         });
@@ -2229,11 +2371,11 @@ fn paint_commits(
     };
     let mut rows: Vec<(String, Option<String>, String, Option<String>)> = vec![(
         "upcoming".to_string(),
-        stats.upcoming.as_ref().map(|b| b.url.clone()),
-        value(stats.upcoming.as_ref().map(|bucket| &bucket.count)),
+        upcoming.as_ref().map(|b| b.url.clone()),
+        value(upcoming.as_ref().map(|bucket| &bucket.count)),
         None,
     )];
-    for r in &stats.releases {
+    for r in releases {
         rows.push((
             r.tag.clone(),
             Some(r.url.clone()),
@@ -2258,7 +2400,7 @@ fn paint_commits(
     // The selection index counts only navigable (URL-bearing) rows; the sole
     // url-less row is a commit-less "upcoming", which then shifts the rendered
     // caret row down by one.
-    let sel_row = selected.map(|k| if stats.upcoming.is_some() { k } else { k + 1 });
+    let sel_row = selected.map(|k| if upcoming.is_some() { k } else { k + 1 });
 
     let mut caret = None;
     for (i, (label, url, value, age)) in rows.iter().enumerate() {
@@ -2993,8 +3135,7 @@ impl<'a> App<'a> {
         let warnings: Vec<_> = self
             .fetch_issues
             .iter()
-            .filter(|issue| issue.warning)
-            .map(|issue| issue.scope)
+            .filter_map(FetchIssue::warning_scope)
             .collect();
         let caret = render_dashboard(
             self.program.screen_mut(),
@@ -3992,8 +4133,7 @@ mod tests {
             title: format!("merged-{n}"),
             branch: String::new(),
             url: format!("https://merged/{n}"),
-            release: None,
-            release_unknown: false,
+            release: merged::ReleaseStatus::Unshipped,
             merged_at: None,
         }
     }
@@ -4064,8 +4204,7 @@ mod tests {
     fn mark_read_ignores_absent_selection_and_shipments() {
         let sections = Sections {
             merged: Some(vec![merged_row(1)]),
-            commits: Some(commits::CommitStats {
-                available: true,
+            commits: Some(commits::CommitStats::Available {
                 upcoming: Some(commits::Bucket {
                     count: commits::Count {
                         mine: 1,
@@ -4306,8 +4445,7 @@ mod tests {
                     })
                     .collect(),
             ),
-            commits: Some(commits::CommitStats {
-                available: true,
+            commits: Some(commits::CommitStats::Available {
                 upcoming: Some(commits::Bucket {
                     count: commits::Count {
                         mine: 1,
@@ -4389,7 +4527,7 @@ mod tests {
                 ..Sections::EMPTY
             },
             issues: vec![FetchIssue::new(
-                FetchScope::Mine,
+                FetchErrorTarget::Mine,
                 &anyhow::anyhow!("open PR request failed"),
             )],
             shipment_scan: false,
@@ -4525,14 +4663,13 @@ mod tests {
     #[test]
     fn mouse_opens_release_cells_instead_of_the_pr_and_skips_url_less_shipments() {
         let mut row = merged_row(1);
-        row.release = Some(commits::ReleaseRef {
+        row.release = merged::ReleaseStatus::Shipped(commits::ReleaseRef {
             tag: "v1".into(),
             url: "https://release/v1".into(),
         });
         let sections = Sections {
             merged: Some(vec![row]),
-            commits: Some(commits::CommitStats {
-                available: true,
+            commits: Some(commits::CommitStats::Available {
                 upcoming: None,
                 releases: vec![commits::Release {
                     tag: "v1".into(),
@@ -4580,8 +4717,7 @@ mod tests {
         use uncurses::text::WidthMode;
 
         let sections = Sections {
-            commits: Some(commits::CommitStats {
-                available: true,
+            commits: Some(commits::CommitStats::Available {
                 upcoming: Some(commits::Bucket {
                     count: commits::Count {
                         mine: 1,
@@ -4899,8 +5035,7 @@ mod tests {
             ),
             queue: Some((1..=30).map(|n| queue_row(n, false, false)).collect()),
             merged: Some((31..=40).map(merged_row).collect()),
-            commits: Some(commits::CommitStats {
-                available: true,
+            commits: Some(commits::CommitStats::Available {
                 upcoming: Some(commits::Bucket {
                     count: commits::Count {
                         mine: 1,
@@ -5148,8 +5283,8 @@ mod tests {
                 );
 
                 assert_eq!(outcome.issues.len(), 1, "{search}: {:?}", outcome.issues);
-                assert_eq!(outcome.issues[0].scope, FetchScope::Reviews);
-                assert!(outcome.issues[0].warning, "{search}: not stale");
+                assert_eq!(outcome.issues[0].scope(), FetchScope::Reviews);
+                assert!(outcome.issues[0].is_warning(), "{search}: not stale");
                 assert!(outcome.issues[0].message.contains("reviews unavailable"));
                 let rows = outcome.sections.reviews.as_ref().expect("rows kept");
                 assert_eq!(rows.len(), total, "{search}");
@@ -6222,7 +6357,7 @@ mod tests {
             outcome
                 .issues
                 .iter()
-                .map(|issue| issue.scope)
+                .map(FetchIssue::scope)
                 .collect::<Vec<_>>(),
             [
                 FetchScope::Reviews,
@@ -6236,7 +6371,7 @@ mod tests {
             outcome
                 .issues
                 .iter()
-                .all(|issue| issue.message.contains("500") && !issue.stale)
+                .all(|issue| issue.message.contains("500") && !issue.is_stale())
         );
         assert_eq!(outcome.status().lines().count(), outcome.issues.len());
         assert!(outcome.sections.merged.is_none());
@@ -6284,7 +6419,7 @@ mod tests {
             );
 
             assert_eq!(outcome.issues.len(), 1);
-            assert_eq!(outcome.issues[0].scope, expected_scope);
+            assert_eq!(outcome.issues[0].scope(), expected_scope);
             assert!(outcome.issues[0].message.contains("injected field error"));
             assert_eq!(
                 outcome.sections.queue.is_some(),
@@ -6341,7 +6476,7 @@ mod tests {
             outcome
                 .issues
                 .iter()
-                .map(|issue| issue.scope)
+                .map(FetchIssue::scope)
                 .collect::<Vec<_>>(),
             [FetchScope::Queue, FetchScope::Mine]
         );
@@ -6488,8 +6623,8 @@ mod tests {
 
             let outcome = fetch(&cli, &client, &repo, "me", &mut None, true, true);
             assert_eq!(outcome.issues.len(), 1, "{:?}", outcome.issues);
-            assert_eq!(outcome.issues[0].scope, scope);
-            assert_eq!(outcome.issues[0].warning, scope == FetchScope::Reviews);
+            assert_eq!(outcome.issues[0].scope(), scope);
+            assert_eq!(outcome.issues[0].is_warning(), scope == FetchScope::Reviews);
             assert!(outcome.issues[0].message.contains("injected alias error"));
             assert_eq!(
                 outcome.sections.queue.as_ref().map(Vec::len),
@@ -6504,7 +6639,7 @@ mod tests {
         fake.set_response_on_call(GRAPHQL, 1, 502, &[], "bad gateway");
         let outcome = fetch(&cli, &client, &repo, "me", &mut None, true, true);
 
-        let scopes: Vec<_> = outcome.issues.iter().map(|issue| issue.scope).collect();
+        let scopes: Vec<_> = outcome.issues.iter().map(FetchIssue::scope).collect();
         assert_eq!(scopes.len(), 3, "{scopes:?}");
         for scope in [
             FetchScope::Queue,
@@ -6513,7 +6648,7 @@ mod tests {
         ] {
             assert!(scopes.contains(&scope), "{scopes:?}");
         }
-        assert!(outcome.issues.iter().all(|issue| !issue.warning));
+        assert!(outcome.issues.iter().all(FetchIssue::is_error));
         assert!(outcome.sections.queue.is_none());
         assert!(outcome.sections.reviews.is_none());
         assert!(outcome.sections.reviewed_merged.is_none());
@@ -6610,9 +6745,9 @@ mod tests {
             );
 
             assert_eq!(outcome.issues.len(), 1);
-            assert_eq!(outcome.issues[0].scope, scope);
-            assert!(outcome.issues[0].warning);
-            assert!(!outcome.issues[0].stale);
+            assert_eq!(outcome.issues[0].scope(), scope);
+            assert!(outcome.issues[0].is_warning());
+            assert!(!outcome.issues[0].is_stale());
             assert!(
                 outcome.issues[0]
                     .message
@@ -6659,15 +6794,12 @@ mod tests {
             false,
         );
 
-        assert!(
-            outcome
-                .sections
-                .commits
-                .as_ref()
-                .is_some_and(|stats| !stats.available)
+        assert_eq!(
+            outcome.sections.commits,
+            Some(commits::CommitStats::Unavailable)
         );
         assert_eq!(outcome.issues.len(), 1);
-        assert_eq!(outcome.issues[0].scope, FetchScope::Shipments);
+        assert_eq!(outcome.issues[0].scope(), FetchScope::Shipments);
         assert!(outcome.status().contains("My Shipments unavailable"));
     }
 
@@ -6695,7 +6827,7 @@ mod tests {
 
         assert_eq!(fake.requests(), [GRAPHQL, RELEASES]);
         assert_eq!(outcome.issues.len(), 1);
-        assert_eq!(outcome.issues[0].scope, FetchScope::ReleaseMetadata);
+        assert_eq!(outcome.issues[0].scope(), FetchScope::ReleaseMetadata);
         assert!(
             outcome
                 .status()
@@ -6706,7 +6838,10 @@ mod tests {
             [(3, None), (2, None), (1, None)]
         );
         let rows = outcome.sections.merged.as_ref().unwrap();
-        assert!(rows.iter().all(|row| row.release_unknown));
+        assert!(
+            rows.iter()
+                .all(|row| row.release == merged::ReleaseStatus::Unknown)
+        );
         let table = merged::to_table(rows, true, &HashSet::new(), false);
         assert!(table.rows.iter().all(|row| row[4].text == "?"));
     }
@@ -6733,11 +6868,13 @@ mod tests {
             true,
         );
 
-        let stats = outcome.sections.commits.as_ref().unwrap();
-        assert!(stats.available);
+        let Some(commits::CommitStats::Available { releases, .. }) =
+            outcome.sections.commits.as_ref()
+        else {
+            panic!("expected available commit stats");
+        };
         assert_eq!(
-            stats
-                .releases
+            releases
                 .iter()
                 .map(|release| release.count.is_some())
                 .collect::<Vec<_>>(),
@@ -6751,9 +6888,9 @@ mod tests {
         assert!(!outcome.status().contains("My Shipments stale"));
         assert!(outcome.status().contains("Merged release metadata stale"));
         let rows = outcome.sections.merged.as_ref().unwrap();
-        assert!(rows[0].release_unknown);
-        assert!(rows[1].release_unknown);
-        assert!(!rows[2].release_unknown);
+        assert_eq!(rows[0].release, merged::ReleaseStatus::Unknown);
+        assert_eq!(rows[1].release, merged::ReleaseStatus::Unknown);
+        assert!(rows[2].release.shipped().is_some());
         let table = merged::to_table(rows, true, &HashSet::new(), false);
         assert_eq!(table.rows[0][4].text, "?");
         assert_eq!(table.rows[1][4].text, "?");
@@ -6789,9 +6926,13 @@ mod tests {
 
             assert!(outcome.issues.is_empty(), "{:?}", outcome.issues);
             assert!(!outcome.has_errors());
-            let stats = outcome.sections.commits.as_ref().unwrap();
+            let Some(commits::CommitStats::Available { releases, .. }) =
+                outcome.sections.commits.as_ref()
+            else {
+                panic!("expected available commit stats");
+            };
             assert_eq!(
-                stats.releases[0].count,
+                releases[0].count,
                 Some(commits::Count {
                     mine: 1,
                     capped: true,
@@ -6802,7 +6943,7 @@ mod tests {
                 [(3, None), (2, Some("v2".into())), (1, Some("v1".into()))]
             );
             let rows = outcome.sections.merged.as_ref().unwrap();
-            assert!(rows[0].release_unknown);
+            assert_eq!(rows[0].release, merged::ReleaseStatus::Unknown);
             let table = merged::to_table(rows, true, &HashSet::new(), false);
             assert_eq!(table.rows[0][4].text, "?");
         }
@@ -6864,10 +7005,9 @@ mod tests {
         );
         assert!(outcome.status().contains("Merged release metadata stale"));
         let rows = outcome.sections.merged.as_ref().unwrap();
-        assert!(rows[0].release_unknown);
-        assert!(rows[1].release_unknown);
-        assert!(!rows[2].release_unknown);
-        assert_eq!(rows[2].release.as_ref().unwrap().tag, "v1");
+        assert_eq!(rows[0].release, merged::ReleaseStatus::Unknown);
+        assert_eq!(rows[1].release, merged::ReleaseStatus::Unknown);
+        assert_eq!(rows[2].release.shipped().unwrap().tag, "v1");
     }
 
     #[test]
@@ -6902,7 +7042,7 @@ mod tests {
             current
                 .issues
                 .iter()
-                .map(|issue| issue.scope)
+                .map(FetchIssue::scope)
                 .collect::<Vec<_>>(),
             [
                 FetchScope::Reviews,
@@ -6912,7 +7052,7 @@ mod tests {
                 FetchScope::Merged,
             ]
         );
-        assert!(current.issues.iter().all(|issue| issue.stale));
+        assert!(current.issues.iter().all(FetchIssue::is_stale));
         assert!(current.sections.merged.is_some());
         assert_eq!(current.sections.queue_next_eta, Some(42));
         assert_eq!(current.sections.reviews_total, Some(154));
@@ -6961,13 +7101,13 @@ mod tests {
             fetch(&cli, &client, &repo, "me", &mut branch, true, true).reconcile(Some(previous));
 
         assert_eq!(current.issues.len(), 2);
-        assert!(current.issues.iter().all(|issue| issue.stale));
+        assert!(current.issues.iter().all(FetchIssue::is_stale));
         assert!(
             current
                 .sections
                 .commits
                 .as_ref()
-                .is_some_and(|stats| stats.available),
+                .is_some_and(commits::CommitStats::is_available),
             "successful shipment data must be retained"
         );
         assert_eq!(shipped(&current.sections), shipped_before);
@@ -7014,11 +7154,14 @@ mod tests {
     }
 
     fn bucket_counts(sections: &Sections) -> (Option<usize>, Vec<Option<usize>>) {
-        let stats = sections.commits.as_ref().unwrap();
+        let Some(commits::CommitStats::Available { upcoming, releases }) =
+            sections.commits.as_ref()
+        else {
+            panic!("expected available commit stats");
+        };
         (
-            stats.upcoming.as_ref().map(|bucket| bucket.count.mine),
-            stats
-                .releases
+            upcoming.as_ref().map(|bucket| bucket.count.mine),
+            releases
                 .iter()
                 .map(|release| release.count.map(|count| count.mine))
                 .collect(),
@@ -7049,7 +7192,7 @@ mod tests {
             (Some(1), vec![Some(1); 2])
         );
         assert_eq!(limited.issues.len(), 3);
-        assert!(limited.issues.iter().all(|issue| issue.stale));
+        assert!(limited.issues.iter().all(FetchIssue::is_stale));
         assert!(limited.status().contains("My Shipments upcoming stale"));
         assert!(limited.status().contains("My Shipments stale: v2"));
 
@@ -7060,7 +7203,7 @@ mod tests {
             bucket_counts(&cooldown.sections),
             (Some(1), vec![Some(1); 2])
         );
-        assert!(cooldown.issues.iter().all(|issue| issue.stale));
+        assert!(cooldown.issues.iter().all(FetchIssue::is_stale));
     }
 
     #[test]
@@ -7077,7 +7220,7 @@ mod tests {
             bucket_counts(&outcome.sections),
             (Some(1), vec![Some(1); 2])
         );
-        assert!(outcome.issues.iter().all(|issue| issue.stale));
+        assert!(outcome.issues.iter().all(FetchIssue::is_stale));
     }
 
     #[test]
@@ -7112,7 +7255,7 @@ mod tests {
             (Some(2), vec![Some(1), Some(2)])
         );
         assert_eq!(outcome.issues.len(), 1);
-        assert!(outcome.issues[0].stale);
+        assert!(outcome.issues[0].is_stale());
         assert!(outcome.status().contains("My Shipments stale: v2"));
     }
 
@@ -7189,7 +7332,7 @@ mod tests {
             (Some(1), vec![None, Some(1)])
         );
         assert_eq!(outcome.issues.len(), 1);
-        assert!(!outcome.issues[0].stale);
+        assert!(!outcome.issues[0].is_stale());
         assert!(outcome.status().contains("My Shipments unavailable: v2"));
     }
 
@@ -7382,12 +7525,20 @@ mod tests {
     #[test]
     fn skipped_view_keeps_its_errors_in_fetch_order() {
         let error = anyhow::anyhow!("boom");
-        let mut queue = FetchIssue::new(FetchScope::Queue, &error);
-        queue.stale = true;
-        let previous = vec![queue, FetchIssue::new(FetchScope::ReviewedMerged, &error)];
+        let queue = FetchIssue {
+            kind: FetchIssueKind::Error {
+                stale: true,
+                target: FetchErrorTarget::Queue,
+            },
+            message: format!("{error:#}"),
+        };
+        let previous = vec![
+            queue,
+            FetchIssue::new(FetchErrorTarget::ReviewedMerged, &error),
+        ];
         let outcome = FetchOutcome {
             sections: Sections::EMPTY,
-            issues: vec![FetchIssue::new(FetchScope::Reviews, &error)],
+            issues: vec![FetchIssue::new(FetchErrorTarget::Reviews, &error)],
             shipment_scan: false,
         }
         .merge(
@@ -7411,7 +7562,7 @@ mod tests {
         let start = timefmt::parse_ts("2026-01-10T12:00:00Z").unwrap();
         let at = |tick: i64| start + chrono::TimeDelta::minutes(5 * tick);
         let failed = [FetchIssue::new(
-            FetchScope::ReviewedMerged,
+            FetchErrorTarget::ReviewedMerged,
             &anyhow::anyhow!("boom"),
         )];
         let mut schedule = Schedule::default();
@@ -7437,8 +7588,8 @@ mod tests {
         let start = timefmt::parse_ts("2026-01-10T12:00:00Z").unwrap();
         let at = |tick: i64| start + chrono::TimeDelta::minutes(5 * tick);
         let partial = [FetchIssue {
-            warning: true,
-            ..FetchIssue::new(FetchScope::ReviewedMerged, &anyhow::anyhow!("denied"))
+            kind: FetchIssueKind::Warning(FetchScope::ReviewedMerged),
+            message: "denied".to_string(),
         }];
         let mut schedule = Schedule::default();
         let due = schedule.next(View::Mine, false, false);
@@ -7462,7 +7613,7 @@ mod tests {
         let due = schedule.next(View::Mine, false, true);
         assert!(due.shipments, "a skipped scan must stay due");
         let failure = [FetchIssue::new(
-            FetchScope::Shipments,
+            FetchErrorTarget::Shipments(ShipmentFailure::Scan),
             &anyhow::anyhow!("rate limit"),
         )];
         schedule.record(due, &failure, at, true, false);
@@ -8238,18 +8389,17 @@ mod tests {
                 "{name}: {requests:?}"
             );
             if let Some(stats) = &sections.commits {
-                assert!(stats.available, "{name}: {requests:?}");
-                assert_eq!(
-                    stats.upcoming,
-                    Some(commits::Bucket {
-                        count: commits::Count {
-                            mine: 1,
-                            capped: false
-                        },
-                        url: "https://github.com/o/r/compare/v2...trunk".to_string(),
-                    }),
-                    "{name}"
-                );
+                let commits::CommitStats::Available { upcoming, .. } = stats else {
+                    panic!("{name}: expected available commit stats: {requests:?}");
+                };
+                let expected = commits::Bucket {
+                    count: commits::Count {
+                        mine: 1,
+                        capped: false,
+                    },
+                    url: "https://github.com/o/r/compare/v2...trunk".to_string(),
+                };
+                assert_eq!(upcoming.as_ref(), Some(&expected), "{name}");
             }
             let refreshed = fetch(
                 &cli,
@@ -8402,7 +8552,7 @@ mod tests {
                 .sections
                 .commits
                 .as_ref()
-                .is_none_or(|stats| !stats.available)
+                .is_none_or(|stats| !stats.is_available())
         );
         assert!(
             outcome
@@ -8425,7 +8575,13 @@ mod tests {
         let cli = Cli::try_parse_from(["prowl"]).unwrap();
         let repo = Repo::parse("o/r").unwrap();
         let (cached, _) = fetch_offline(&["prowl"], tagged());
-        assert!(cached.commits.as_ref().unwrap().upcoming.is_some());
+        assert!(matches!(
+            cached.commits.as_ref(),
+            Some(commits::CommitStats::Available {
+                upcoming: Some(_),
+                ..
+            })
+        ));
 
         let (client, fake, _) = core_limited();
         let me = client.me().unwrap();
@@ -8440,13 +8596,17 @@ mod tests {
             outcome
                 .issues
                 .iter()
-                .map(|issue| issue.scope)
+                .map(FetchIssue::scope)
                 .collect::<Vec<_>>(),
             [FetchScope::Shipments, FetchScope::ReleaseMetadata]
         );
-        let stats = outcome.sections.commits.as_ref().unwrap();
-        assert!(stats.available);
-        assert!(stats.upcoming.is_some());
+        assert!(matches!(
+            outcome.sections.commits.as_ref(),
+            Some(commits::CommitStats::Available {
+                upcoming: Some(_),
+                ..
+            })
+        ));
         assert_eq!(outcome.sections.merged.as_ref().map(Vec::len), Some(3));
         assert!(!outcome.status().contains("upcoming unavailable"));
         assert_eq!(fake.requests(), ["GET /user", GRAPHQL, GRAPHQL, GRAPHQL]);
@@ -8470,14 +8630,14 @@ mod tests {
             outcome
                 .issues
                 .iter()
-                .map(|issue| issue.scope)
+                .map(FetchIssue::scope)
                 .collect::<Vec<_>>(),
             [FetchScope::Upcoming, FetchScope::Merged]
         );
         assert!(outcome.sections.merged.is_none());
         assert!(outcome.sections.prs.is_some());
         assert!(outcome.sections.reviews.is_some());
-        assert!(outcome.sections.commits.as_ref().unwrap().available);
+        assert!(outcome.sections.commits.as_ref().unwrap().is_available());
         assert_eq!(fake.requests()[0], "GET /repos/o/r");
 
         let (previous, _) = fetch_offline(&["prowl"], tagged());
@@ -8488,7 +8648,7 @@ mod tests {
             reconciled
                 .issues
                 .iter()
-                .any(|issue| issue.scope == FetchScope::Merged && issue.stale)
+                .any(|issue| issue.scope() == FetchScope::Merged && issue.is_stale())
         );
     }
 
@@ -8517,7 +8677,7 @@ mod tests {
             outcome
                 .issues
                 .iter()
-                .map(|issue| issue.scope)
+                .map(FetchIssue::scope)
                 .collect::<Vec<_>>(),
             [FetchScope::Reviews, FetchScope::ReviewedMerged]
         );
@@ -8651,7 +8811,7 @@ mod tests {
             );
 
             assert_eq!(outcome.issues.len(), 1, "{:?}", outcome.issues);
-            assert_eq!(outcome.issues[0].scope, scope);
+            assert_eq!(outcome.issues[0].scope(), scope);
             assert_eq!(
                 outcome.issues[0].message,
                 "GraphQL error: Search unavailable"
@@ -8738,10 +8898,12 @@ mod tests {
                 requests.iter().all(|r| r.starts_with("GET ")),
                 "{name}: {requests:?}"
             );
-            let stats = sections.commits.as_ref().unwrap();
-            assert!(stats.available, "{name}: {requests:?}");
+            let Some(commits::CommitStats::Available { upcoming, .. }) = sections.commits.as_ref()
+            else {
+                panic!("{name}: expected available commit stats: {requests:?}");
+            };
             assert_eq!(
-                stats.upcoming,
+                *upcoming,
                 Some(commits::Bucket {
                     count: commits::Count {
                         mine,
@@ -8816,20 +8978,13 @@ mod tests {
 
         assert_eq!(branch, None);
         assert_eq!(first.issues.len(), 2);
-        assert_eq!(first.issues[0].scope, FetchScope::Upcoming);
-        assert_eq!(first.issues[1].scope, FetchScope::Merged);
+        assert_eq!(first.issues[0].scope(), FetchScope::Upcoming);
+        assert_eq!(first.issues[1].scope(), FetchScope::Merged);
         assert!(first.sections.merged.is_none());
         assert!(first.status().contains("upcoming unavailable"));
-        let first_stats = first.sections.commits.as_ref().unwrap();
-        assert!(first_stats.available);
-        assert_eq!(first_stats.upcoming, None);
         assert_eq!(
-            first_stats
-                .releases
-                .iter()
-                .map(|release| { (release.tag.as_str(), release.count.as_ref().unwrap().mine) })
-                .collect::<Vec<_>>(),
-            [("v2", 1), ("v1", 1)]
+            bucket_counts(&first.sections),
+            (None, vec![Some(1), Some(1)])
         );
         assert!(
             first_requests
@@ -8847,8 +9002,13 @@ mod tests {
         let refresh_requests = &all_requests[first_requests.len()..];
         assert!(recovered.issues.is_empty(), "{:?}", recovered.issues);
         assert_eq!(branch.as_deref(), Some("trunk"));
-        let recovered_stats = recovered.sections.commits.as_ref().unwrap();
-        let upcoming = recovered_stats.upcoming.as_ref().unwrap();
+        let commits::CommitStats::Available {
+            upcoming: Some(upcoming),
+            ..
+        } = recovered.sections.commits.as_ref().unwrap()
+        else {
+            panic!("expected available commit stats with upcoming");
+        };
         assert_eq!(upcoming.count.mine, 2);
         assert_eq!(upcoming.url, "https://github.com/o/r/compare/v2...trunk");
         assert_eq!(
@@ -8870,7 +9030,7 @@ mod tests {
             .merged
             .iter()
             .flatten()
-            .map(|row| (row.number, row.release.as_ref().map(|r| r.tag.clone())))
+            .map(|row| (row.number, row.release.shipped().map(|r| r.tag.clone())))
             .collect()
     }
 
@@ -9032,9 +9192,9 @@ mod tests {
         let second = second.merge(Some(first.sections), first.issues, second_due);
         let rows = second.sections.merged.as_ref().unwrap();
         let shipped_pr = rows.iter().find(|row| row.number == 2).unwrap();
-        assert_eq!(shipped_pr.release.as_ref().unwrap().tag, "v2");
+        assert_eq!(shipped_pr.release.shipped().unwrap().tag, "v2");
         let new_pr = rows.iter().find(|row| row.number == 3).unwrap();
-        assert!(new_pr.release_unknown);
+        assert_eq!(new_pr.release, merged::ReleaseStatus::Unknown);
         assert_eq!(
             merged::to_table(rows, true, &HashSet::new(), false)
                 .rows
@@ -9120,16 +9280,17 @@ mod tests {
             mine,
             capped: false,
         };
-        let stats = sections.commits.unwrap();
+        let Some(commits::CommitStats::Available { upcoming, releases }) = sections.commits else {
+            panic!("expected available commit stats");
+        };
         assert_eq!(
-            stats.upcoming,
+            upcoming,
             Some(commits::Bucket {
                 count: count(1),
                 url: "https://github.com/o/r/compare/v2...main".to_string(),
             })
         );
-        let releases: Vec<_> = stats
-            .releases
+        let releases: Vec<_> = releases
             .iter()
             .map(|r| (r.tag.as_str(), r.count.unwrap()))
             .collect();
@@ -9146,15 +9307,17 @@ mod tests {
             ]
         );
         assert_eq!(shipped(&sections), [(1, None)]);
-        let stats = sections.commits.unwrap();
+        let Some(commits::CommitStats::Available { upcoming, releases }) = sections.commits else {
+            panic!("expected available commit stats");
+        };
         assert_eq!(
-            stats.upcoming,
+            upcoming,
             Some(commits::Bucket {
                 count: count(101),
                 url: "https://github.com/o/r/commits/main".to_string(),
             })
         );
-        assert_eq!(stats.releases, []);
+        assert_eq!(releases, []);
     }
 
     fn with_errors(numbers: &[i64], errors: serde_json::Value) -> String {
@@ -9198,7 +9361,7 @@ mod tests {
                     outcome
                         .issues
                         .iter()
-                        .any(|issue| issue.scope == FetchScope::Queue && !issue.warning),
+                        .any(|issue| issue.scope() == FetchScope::Queue && issue.is_error()),
                     tick >= 2 && queue_fails
                 );
                 schedule.record(
@@ -9253,7 +9416,7 @@ mod tests {
                     .map(|row| row.number)
                     .collect();
                 assert_eq!(prs, [1]);
-                assert!(merged.issues.iter().all(|i| i.scope.is_shipment_scan()));
+                assert!(merged.issues.iter().all(|i| i.scope().is_shipment_scan()));
                 assert!(!merged.issues.is_empty());
                 assert_eq!(schedule.mine.map(|fetched| fetched.refresh), Some(3));
                 assert_eq!(schedule.age_note(View::Mine, now), None);
@@ -9338,8 +9501,8 @@ mod tests {
                 let queue_issue = outcome
                     .issues
                     .iter()
-                    .find(|issue| issue.scope == FetchScope::Queue)
-                    .map(|issue| issue.warning);
+                    .find(|issue| issue.scope() == FetchScope::Queue)
+                    .map(FetchIssue::is_warning);
                 observed.push((
                     outcome.has_errors(),
                     queue_issue,
@@ -9569,7 +9732,7 @@ mod tests {
         fn metadata_is_stale(&self) -> bool {
             self.issues
                 .iter()
-                .any(|issue| issue.scope == FetchScope::ReleaseMetadata && issue.stale)
+                .any(|issue| issue.scope() == FetchScope::ReleaseMetadata && issue.is_stale())
         }
     }
 

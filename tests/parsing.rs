@@ -366,7 +366,7 @@ fn merged_parses_sorts_desc_and_caps() {
     // Most recently merged first.
     assert_eq!(rows[0].number, 6649);
     // No release map supplied, so nothing is annotated as shipped.
-    assert!(rows[0].release.is_none());
+    assert_eq!(rows[0].release, merged::ReleaseStatus::Unshipped);
     // Strictly descending merge timestamps.
     let ts: Vec<&Option<String>> = rows.iter().map(|r| &r.merged_at).collect();
     assert!(ts.windows(2).all(|w| w[0] >= w[1]));
