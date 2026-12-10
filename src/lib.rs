@@ -218,15 +218,15 @@ pub fn run() -> Result<()> {
     }
 
     watch::install_termination_handler()?;
-    let result = if cli.once {
+    let outcome = if cli.once {
         // An inline screen swallows input while the fetch runs, then leaves the
         // dashboard in the terminal.
-        watch::run_once_interactive(terminal, &cli, &client, &repo)
+        Ok(watch::run_once_interactive(terminal, &cli, &client, &repo))
     } else {
         watch::run_watch(terminal, &cli, &client, &repo)
     };
-    if watch::termination_requested() {
-        std::process::exit(130);
+    match watch::resolve_interactive_exit(outcome, watch::termination_requested())? {
+        watch::ExitOutcome::Terminated => std::process::exit(130),
+        watch::ExitOutcome::Result(result) => result,
     }
-    result
 }

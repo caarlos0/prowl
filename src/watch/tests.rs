@@ -1458,3 +1458,52 @@ fn repeated_merged_warning_does_not_silence_open_pr_bell() {
     assert!(second, "open PR change rings: {armed:?}");
     assert!(!armed.merged, "merged baseline stays unarmed");
 }
+
+#[test]
+fn watch_startup_and_teardown_errors_take_precedence_over_termination() {
+    let stop_err = resolve_interactive_exit(
+        run_watch_lifecycle(
+            || Ok(()),
+            |()| Ok(()),
+            |()| Err(anyhow::anyhow!("teardown failed")),
+        ),
+        true,
+    );
+    assert_eq!(
+        stop_err.err().map(|e| e.to_string()).as_deref(),
+        Some("teardown failed")
+    );
+
+    let start_err = resolve_interactive_exit(
+        run_watch_lifecycle(
+            || Err::<(), _>(anyhow::anyhow!("startup failed")),
+            |()| Ok(()),
+            |()| Ok(()),
+        ),
+        true,
+    );
+    assert_eq!(
+        start_err.err().map(|e| e.to_string()).as_deref(),
+        Some("startup failed")
+    );
+
+    let terminated = resolve_interactive_exit(
+        run_watch_lifecycle(
+            || Ok(()),
+            |()| Err(anyhow::anyhow!("loop error")),
+            |()| Ok(()),
+        ),
+        true,
+    );
+    assert!(matches!(terminated, Ok(ExitOutcome::Terminated)));
+
+    let loop_err = resolve_interactive_exit(
+        run_watch_lifecycle(
+            || Ok(()),
+            |()| Err(anyhow::anyhow!("loop error")),
+            |()| Ok(()),
+        ),
+        false,
+    );
+    assert!(matches!(loop_err, Ok(ExitOutcome::Result(Err(_)))));
+}

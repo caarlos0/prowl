@@ -201,18 +201,47 @@ pub(super) fn run_once_interactive(
     Ok(())
 }
 
+pub(super) enum ExitOutcome {
+    Result(Result<()>),
+    Terminated,
+}
+
+pub(super) fn resolve_interactive_exit(
+    outcome: Result<Result<()>>,
+    terminated: bool,
+) -> Result<ExitOutcome> {
+    let result = outcome?;
+    if terminated {
+        Ok(ExitOutcome::Terminated)
+    } else {
+        Ok(ExitOutcome::Result(result))
+    }
+}
+
+fn run_watch_lifecycle<T>(
+    start: impl FnOnce() -> Result<T>,
+    run: impl FnOnce(&mut T) -> Result<()>,
+    stop: impl FnOnce(T) -> Result<()>,
+) -> Result<Result<()>> {
+    // `stop` always runs, so `Program::finish` restores the terminal after
+    // a clean quit or an error from the event loop.
+    let mut app = start()?;
+    let result = run(&mut app);
+    stop(app)?;
+    Ok(result)
+}
+
 pub(super) fn run_watch(
     terminal: Terminal<Stdin, Stdout>,
     cli: &Cli,
     client: &Client,
     repo: &Repo,
-) -> Result<()> {
-    // `stop` always runs, so `Program::finish` restores the terminal after
-    // a clean quit or an error from the event loop.
-    let mut app = App::start(terminal, cli, client, repo)?;
-    let result = app.run();
-    app.stop()?;
-    result
+) -> Result<Result<()>> {
+    run_watch_lifecycle(
+        || App::start(terminal, cli, client, repo),
+        App::run,
+        App::stop,
+    )
 }
 
 /// What a keypress or resize means to the watch loop in normal (non-search) mode.
