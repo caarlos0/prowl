@@ -667,6 +667,39 @@ impl Client {
         let r: R = self.get(&format!("repos/{}/{}", repo.owner, repo.name))?;
         Ok(r.default_branch)
     }
+
+    /// Keep the merged PR search available even if REST core is exhausted.
+    pub(crate) fn default_branch_with_fallback(&self, repo: &Repo) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Data {
+            repository: Option<Repository>,
+        }
+        #[derive(Deserialize)]
+        struct Repository {
+            #[serde(rename = "defaultBranchRef")]
+            default_branch_ref: Option<Branch>,
+        }
+        #[derive(Deserialize)]
+        struct Branch {
+            name: String,
+        }
+        match self.default_branch(repo) {
+            Ok(branch) => return Ok(branch),
+            Err(error)
+                if error
+                    .downcast_ref::<RateLimited>()
+                    .is_some_and(|limit| limit.resource == Resource::Core) => {}
+            Err(error) => return Err(error),
+        }
+        let data: Data = self.graphql(
+            "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { defaultBranchRef { name } } }",
+            serde_json::json!({ "owner": repo.owner, "name": repo.name }),
+        )?;
+        data.repository
+            .and_then(|repository| repository.default_branch_ref)
+            .map(|branch| branch.name)
+            .context("GitHub did not report a default branch")
+    }
 }
 
 /// Turn a ureq error into a concise message; flags auth failures.

@@ -10,3 +10,6 @@ cargo test
 ```
 
 Tests are offline (`tests/fixtures/` and `github::fake::client`).
+
+Filter My merged PRs by the resolved default branch in the GitHub search,
+before the result limit. Reviewed & merged has no base-branch filter.
