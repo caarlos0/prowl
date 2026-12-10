@@ -418,6 +418,7 @@ mod tests {
             title: format!("PR {number}"),
             url: format!("https://x/{number}"),
             head_ref_name: Some(format!("branch-{number}")),
+            base_ref_name: Some("main".to_string()),
             author: Some(Login {
                 login: author.to_string(),
             }),

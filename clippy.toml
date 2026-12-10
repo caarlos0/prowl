@@ -1,3 +1,4 @@
 disallowed-methods = [
     { path = "uncurses::color::Color::rgb", reason = "define palette colors only in src/status.rs" },
+    { path = "std::process::Command::new", reason = "use crate::cmd::command to strip the OSC 7577 resume token" },
 ]

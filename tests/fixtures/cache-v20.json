@@ -1,0 +1,221 @@
+{
+  "version": 20,
+  "required": true,
+  "saved_at": "12:34:56",
+  "sections": {
+    "merged": [
+      {
+        "number": 101,
+        "title": "Merged PR shipped",
+        "branch": "feat/merged-shipped",
+        "url": "https://github.com/owner/repo/pull/101",
+        "release": {
+          "Shipped": {
+            "tag": "v1.0.0",
+            "url": "https://github.com/owner/repo/releases/tag/v1.0.0"
+          }
+        },
+        "merged_at": "2026-03-31T14:00:00Z"
+      },
+      {
+        "number": 102,
+        "title": "Merged PR unshipped",
+        "branch": "feat/merged-unshipped",
+        "url": "https://github.com/owner/repo/pull/102",
+        "release": "Unshipped",
+        "merged_at": "2026-04-01T14:00:00Z"
+      },
+      {
+        "number": 103,
+        "title": "Merged PR unknown",
+        "branch": "feat/merged-unknown",
+        "url": "https://github.com/owner/repo/pull/103",
+        "release": "Unknown",
+        "merged_at": "2026-04-02T14:00:00Z"
+      }
+    ],
+    "queue": [
+      {
+        "position": 1,
+        "number": 201,
+        "author": "octocat",
+        "title": "Queued PR title",
+        "branch": "feat/queue-branch",
+        "url": "https://github.com/owner/repo/pull/201",
+        "mine": true,
+        "enqueued_at": "2026-04-01T10:00:00Z",
+        "build_started_at": "2026-04-01T10:05:00Z",
+        "checks": {
+          "fail": 1,
+          "running": 2,
+          "pass": 3
+        },
+        "missing_required_checks": 4
+      }
+    ],
+    "queue_next_eta": 420,
+    "prs": [
+      {
+        "number": 301,
+        "is_draft": true,
+        "title": "Open PR with conflicts",
+        "branch": "feat/open-conflicts",
+        "approval": "RequiredApproved",
+        "conflicts": true,
+        "status": "Conflicts",
+        "checks": {
+          "fail": 1,
+          "running": 2,
+          "pass": 5
+        },
+        "unresolved": 3,
+        "unresolved_capped": true,
+        "queue": [
+          2,
+          "QUEUED"
+        ],
+        "url": "https://github.com/owner/repo/pull/301",
+        "updated_at": "2026-04-04T12:00:00Z",
+        "created_at": "2026-04-01T08:00:00Z"
+      },
+      {
+        "number": 302,
+        "is_draft": false,
+        "title": "Open PR with failing checks",
+        "branch": "fix/open-fail",
+        "approval": "Approved",
+        "conflicts": false,
+        "status": "Fail",
+        "checks": {
+          "fail": 2,
+          "running": 1,
+          "pass": 4
+        },
+        "unresolved": 1,
+        "unresolved_capped": false,
+        "queue": null,
+        "url": "https://github.com/owner/repo/pull/302",
+        "updated_at": "2026-04-03T12:00:00Z",
+        "created_at": "2026-04-02T08:00:00Z"
+      },
+      {
+        "number": 303,
+        "is_draft": false,
+        "title": "Open PR with pending checks",
+        "branch": "chore/open-pending",
+        "approval": "Pending",
+        "conflicts": false,
+        "status": "Pending",
+        "checks": {
+          "fail": 0,
+          "running": 3,
+          "pass": 2
+        },
+        "unresolved": 0,
+        "unresolved_capped": false,
+        "queue": [
+          1,
+          "MERGEABLE"
+        ],
+        "url": "https://github.com/owner/repo/pull/303",
+        "updated_at": "2026-04-02T12:00:00Z",
+        "created_at": "2026-04-03T08:00:00Z"
+      },
+      {
+        "number": 304,
+        "is_draft": false,
+        "title": "Open PR with passing checks",
+        "branch": "docs/open-pass",
+        "approval": "RequiredApproved",
+        "conflicts": false,
+        "status": "Pass",
+        "checks": {
+          "fail": 0,
+          "running": 0,
+          "pass": 6
+        },
+        "unresolved": 0,
+        "unresolved_capped": false,
+        "queue": null,
+        "url": "https://github.com/owner/repo/pull/304",
+        "updated_at": "2026-04-01T12:00:00Z",
+        "created_at": "2026-04-04T08:00:00Z"
+      }
+    ],
+    "commits": {
+      "Available": {
+        "upcoming": {
+          "count": {
+            "mine": 7,
+            "capped": true
+          },
+          "url": "https://github.com/owner/repo/compare/v1.0.0...main"
+        },
+        "releases": [
+          {
+            "tag": "v1.0.0",
+            "count": {
+              "mine": 12,
+              "capped": false
+            },
+            "url": "https://github.com/owner/repo/releases/tag/v1.0.0",
+            "published_at": "2026-03-31T15:30:00Z"
+          }
+        ]
+      }
+    },
+    "reviews": [
+      {
+        "number": 401,
+        "is_draft": true,
+        "title": "Review awaiting",
+        "branch": "feat/review-awaiting",
+        "author": "alice",
+        "url": "https://github.com/owner/repo/pull/401",
+        "state": "Awaiting",
+        "updated_at": "2026-04-04T09:00:00Z"
+      },
+      {
+        "number": 402,
+        "is_draft": false,
+        "title": "Review re-requested",
+        "branch": "feat/review-rereview",
+        "author": "bob",
+        "url": "https://github.com/owner/repo/pull/402",
+        "state": "ReReview",
+        "updated_at": "2026-04-03T09:00:00Z"
+      },
+      {
+        "number": 403,
+        "is_draft": false,
+        "title": "Review updated",
+        "branch": "feat/review-updated",
+        "author": "carol",
+        "url": "https://github.com/owner/repo/pull/403",
+        "state": "Updated",
+        "updated_at": "2026-04-02T09:00:00Z"
+      },
+      {
+        "number": 404,
+        "is_draft": false,
+        "title": "Review completed",
+        "branch": "feat/review-done",
+        "author": "dave",
+        "url": "https://github.com/owner/repo/pull/404",
+        "state": "Reviewed",
+        "updated_at": "2026-04-01T09:00:00Z"
+      }
+    ],
+    "reviews_total": 87,
+    "reviewed_merged": [
+      {
+        "number": 501,
+        "title": "Reviewed and merged PR",
+        "branch": "fix/reviewed-merged",
+        "author": "eve",
+        "url": "https://github.com/owner/repo/pull/501",
+        "merged_at": "2026-03-30T18:45:00Z"
+      }
+    ]
+  }
+}
