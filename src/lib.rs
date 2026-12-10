@@ -36,6 +36,7 @@ pub mod merged;
 pub mod model;
 pub mod nav;
 pub mod open;
+mod paths;
 pub mod prs;
 pub mod queue;
 pub mod render;
