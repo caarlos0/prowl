@@ -1,12 +1,22 @@
 use super::*;
-use std::io::Read;
+use clap::Parser;
+use std::io::{Read, Write};
 use std::os::fd::FromRawFd;
 use std::os::unix::ffi::OsStringExt;
 use std::process::Stdio;
 use uncurses::ansi::program_resume::TOKEN_ENV;
-use uncurses::event::{Key, Mouse};
+use uncurses::color::Profile;
+use uncurses::event::{Key, KeyModifiers, Mouse};
+use uncurses::layout::Position;
 
 const TOKEN: &str = "test-resume-token-123456789";
+
+fn lifecycle_test_name() -> String {
+    let module = module_path!()
+        .split_once("::")
+        .map_or(module_path!(), |(_, rest)| rest);
+    format!("{module}::lifecycle")
+}
 
 #[test]
 fn watch_queries_only_used_capabilities() {
@@ -142,8 +152,9 @@ fn child_output(case: &str) -> String {
     // SAFETY: this is the owned slave descriptor returned by openpty.
     let slave = unsafe { std::fs::File::from_raw_fd(slave) };
     let mut command = crate::cmd::command(std::env::current_exe().unwrap());
+    let selector = lifecycle_test_name();
     command
-        .args(["--exact", "resume_tests::lifecycle", "--nocapture"])
+        .args(["--exact", &selector, "--nocapture"])
         .env("PROWL_RESUME_TEST", case)
         .stdin(Stdio::from(slave.try_clone().unwrap()))
         .stdout(Stdio::from(slave.try_clone().unwrap()))
@@ -327,7 +338,7 @@ fn once_apple_color(repo: &Repo) {
 
 fn assert_drained(app: &mut App<'_>) {
     app.probing.drain(&mut app.program).unwrap();
-    assert!(!app.probing.pending);
+    assert!(!app.probing.awaiting_reply());
 }
 
 fn assert_quit(app: &mut App<'_>, key: &str) {
@@ -398,7 +409,7 @@ fn assert_capabilities(app: &mut App<'_>) {
     })
     .unwrap();
     assert_eq!(
-        app.probing.caps.mode(Mode::BACKARROW_KEY),
+        app.probing.capabilities().mode(Mode::BACKARROW_KEY),
         Some(ModeSetting::Set)
     );
 }
@@ -422,7 +433,7 @@ fn quit_before_resize(app: &mut App<'_>) {
 }
 
 fn resume_before_resize(app: &mut App<'_>) {
-    while app.probing.pending || app.probing.pending_resizes > 0 {
+    while app.probing.awaiting_replies_or_resize() {
         assert!(
             app.program
                 .poll_event(Some(Duration::from_secs(2)))
