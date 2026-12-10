@@ -174,6 +174,74 @@ impl FetchIssue {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum TestIssue {
+    GraphqlPartial(FetchScope, &'static str),
+    GraphqlError(FetchScope, &'static str),
+    UpcomingError {
+        compare_url: Option<String>,
+        message: &'static str,
+    },
+    ShipmentScanError(&'static str),
+    ReleaseCountError {
+        tag: String,
+        message: &'static str,
+    },
+    ReleaseMetadataError {
+        stale: bool,
+        message: &'static str,
+    },
+}
+
+#[cfg(test)]
+impl From<TestIssue> for FetchIssue {
+    fn from(issue: TestIssue) -> Self {
+        match issue {
+            TestIssue::GraphqlPartial(scope, message) => FetchIssue::test_warning(scope, message),
+            TestIssue::GraphqlError(scope, message) => {
+                let target = match scope {
+                    FetchScope::Mine => FetchErrorTarget::Mine,
+                    FetchScope::Queue => FetchErrorTarget::Queue,
+                    FetchScope::Merged => FetchErrorTarget::Merged,
+                    FetchScope::Reviews => FetchErrorTarget::Reviews,
+                    FetchScope::ReviewedMerged => FetchErrorTarget::ReviewedMerged,
+                    FetchScope::Upcoming | FetchScope::Shipments | FetchScope::ReleaseMetadata => {
+                        panic!("GraphqlError expects a GraphQL scope, got {scope:?}")
+                    }
+                };
+                FetchIssue::new(target, &anyhow::anyhow!("{message}"))
+            }
+            TestIssue::UpcomingError {
+                compare_url,
+                message,
+            } => FetchIssue::new(
+                FetchErrorTarget::Upcoming { compare_url },
+                &anyhow::anyhow!("{message}"),
+            ),
+            TestIssue::ShipmentScanError(message) => FetchIssue::new(
+                FetchErrorTarget::Shipments(ShipmentFailure::Scan),
+                &anyhow::anyhow!("{message}"),
+            ),
+            TestIssue::ReleaseCountError { tag, message } => {
+                let mut issue = FetchIssue::new(
+                    FetchErrorTarget::Shipments(ShipmentFailure::ReleaseCount { tag: tag.clone() }),
+                    &anyhow::anyhow!("{message}"),
+                );
+                issue.message = format!("{tag}: {}", issue.message);
+                issue
+            }
+            TestIssue::ReleaseMetadataError { stale, message } => FetchIssue {
+                kind: FetchIssueKind::Error {
+                    stale,
+                    target: FetchErrorTarget::ReleaseMetadata,
+                },
+                message: message.replace(['\n', '\r'], " "),
+            },
+        }
+    }
+}
+
 pub(super) struct FetchOutcome {
     sections: Sections,
     issues: Vec<FetchIssue>,
@@ -266,15 +334,42 @@ impl FetchOutcome {
         self.issues.iter().any(FetchIssue::is_error)
     }
 
+    #[cfg(test)]
+    pub(super) fn test_outcome(
+        sections: Sections,
+        issues: impl IntoIterator<Item = TestIssue>,
+        shipment_scan: bool,
+    ) -> Self {
+        Self {
+            sections,
+            issues: issues.into_iter().map(FetchIssue::from).collect(),
+            shipment_scan,
+        }
+    }
+
+    fn has_fresh_shipment_data(&self) -> bool {
+        match &self.sections.commits {
+            Some(commits::CommitStats::Available { upcoming, releases }) => {
+                upcoming.is_some()
+                    || releases.iter().any(|release| release.count.is_some())
+                    || !self
+                        .issues
+                        .iter()
+                        .any(|i| i.is_error() && i.scope().is_shipment_scan())
+            }
+            Some(commits::CommitStats::Unavailable) | None => false,
+        }
+    }
+
     fn has_fresh_mine_data(&self) -> bool {
         self.sections.merged.is_some()
             || self.sections.queue.is_some()
             || self.sections.prs.is_some()
-            || self
-                .sections
-                .commits
-                .as_ref()
-                .is_some_and(commits::CommitStats::is_available)
+            || self.has_fresh_shipment_data()
+    }
+
+    fn has_fresh_reviews_data(&self) -> bool {
+        self.sections.reviews.is_some() || self.sections.reviewed_merged.is_some()
     }
 
     pub(super) fn refresh_facts(&self) -> RefreshFacts {
@@ -293,6 +388,7 @@ impl FetchOutcome {
                     .iter()
                     .any(|i| i.is_error() && i.scope().is_shipment_scan()),
             mine_data_updated: self.has_fresh_mine_data(),
+            reviews_data_updated: self.has_fresh_reviews_data(),
         }
     }
 

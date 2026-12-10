@@ -1428,4 +1428,6 @@ impl<'a> App<'a> {
 }
 
 #[cfg(test)]
+mod state_machine_tests;
+#[cfg(test)]
 mod tests;
