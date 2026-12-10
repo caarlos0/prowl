@@ -223,6 +223,10 @@ impl std::fmt::Display for RateLimited {
 
 impl std::error::Error for RateLimited {}
 
+pub(crate) fn is_rate_limited(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<RateLimited>().is_some()
+}
+
 fn secondary_limit(message: &str) -> bool {
     message
         .to_ascii_lowercase()

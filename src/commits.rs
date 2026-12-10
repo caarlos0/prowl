@@ -3,7 +3,7 @@
 //! APIs. `fetch` also returns a map from PR number to the release that shipped
 //! it, used to annotate the recently-merged section.
 
-use crate::github::{Client, Repo};
+use crate::github::{Client, Repo, is_rate_limited};
 use anyhow::Result;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -121,12 +121,6 @@ impl FetchError {
     pub(crate) fn rate_limited(&self) -> bool {
         is_rate_limited(self.error())
     }
-}
-
-fn is_rate_limited(error: &anyhow::Error) -> bool {
-    format!("{error:#}")
-        .to_ascii_lowercase()
-        .contains("rate limit")
 }
 
 impl CommitStats {
@@ -686,6 +680,66 @@ mod tests {
         }
     }
 
+    const MALFORMED_COMPARE: &str = r#"{"total_commits":"rate limit","commits":[]}"#;
+
+    #[test]
+    fn rate_limit_text_does_not_stop_commit_stats() {
+        let repo = Repo::parse("owner/repo").unwrap();
+        let (client, fake) = fake::client(four_release_routes());
+        for path in [
+            "GET /repos/owner/repo/compare/v4...main",
+            "GET /repos/owner/repo/compare/v3...v4",
+        ] {
+            fake.set_response(path, 200, &[], MALFORMED_COMPARE);
+        }
+
+        let (stats, map, errors) = fetch(&client, &repo, "me", Some("main"), false).unwrap();
+
+        assert!(stats.upcoming.is_none());
+        assert!(stats.releases[0].count.is_none());
+        assert!(
+            stats.releases[1..]
+                .iter()
+                .all(|release| release.count.is_some())
+        );
+        assert!(!map.is_complete());
+        assert_eq!(map.get(&10).map(|release| release.tag.as_str()), Some("v1"));
+        assert!(
+            matches!(errors.as_slice(), [FetchError::Upcoming(_), FetchError::Release { tag, .. }] if tag == "v4"),
+            "{errors:?}",
+        );
+        for error in errors {
+            assert!(
+                format!("{:#}", error.error()).contains("rate limit"),
+                "{error:?}"
+            );
+            assert!(!error.rate_limited(), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn rate_limit_text_does_not_stop_hidden_release_lookup() {
+        let repo = Repo::parse("owner/repo").unwrap();
+        let (client, fake) = fake::client(four_release_routes());
+        fake.set_response(
+            "GET /repos/owner/repo/compare/v3...v4",
+            200,
+            &[],
+            MALFORMED_COMPARE,
+        );
+
+        let (map, errors) = fetch_release_map(&client, &repo, "me", false, &[40, 10]).unwrap();
+
+        assert!(!map.is_complete());
+        assert_eq!(map.get(&10).map(|release| release.tag.as_str()), Some("v1"));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            format!("{:#}", errors[0].error()).contains("rate limit"),
+            "{errors:?}"
+        );
+        assert!(!errors[0].rate_limited(), "{errors:?}");
+    }
+
     #[test]
     fn capped_shipped_range_keeps_lower_bound_and_marks_map_incomplete() {
         let repo = Repo::parse("owner/repo").unwrap();
@@ -756,7 +810,7 @@ mod tests {
                 ("x-ratelimit-remaining", "0"),
                 ("x-ratelimit-reset", "4102444800"),
             ],
-            r#"{"message":"API rate limit exceeded"}"#,
+            r#"{"message":"Forbidden"}"#,
         );
 
         let (stats, map, errors) = fetch(&client, &repo, "me", Some("main"), false).unwrap();
@@ -765,7 +819,11 @@ mod tests {
         assert!(!map.is_complete());
         assert_eq!(fake.requests().len(), 3);
         assert_eq!(errors.len(), 4);
-        assert!(errors.iter().all(FetchError::rate_limited));
+        assert!(errors[0].rate_limited(), "{errors:?}");
+        for error in &errors[1..] {
+            assert_eq!(error.error().to_string(), "skipped after GitHub rate limit");
+            assert!(!error.rate_limited(), "{error:?}");
+        }
     }
 
     #[test]
@@ -779,7 +837,7 @@ mod tests {
                 ("x-ratelimit-remaining", "0"),
                 ("x-ratelimit-reset", "4102444800"),
             ],
-            r#"{"message":"API rate limit exceeded"}"#,
+            r#"{"message":"Forbidden"}"#,
         );
 
         let (map, errors) =
@@ -788,7 +846,7 @@ mod tests {
         assert!(!map.is_complete());
         assert_eq!(fake.requests().len(), 2);
         assert_eq!(errors.len(), 1);
-        assert!(errors[0].rate_limited());
+        assert!(errors[0].rate_limited(), "{errors:?}");
     }
 
     #[test]
