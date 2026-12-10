@@ -1,21 +1,15 @@
 //! Saved CLI defaults, one `flag value` per line.
 
+use crate::paths;
 use anyhow::{Context, Result};
 use clap::Command;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn read() -> Result<Option<(PathBuf, String)>> {
-    let base = if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty())
-    {
-        PathBuf::from(dir)
-    } else if let Some(dir) = std::env::var_os("APPDATA").filter(|dir| !dir.is_empty()) {
-        PathBuf::from(dir)
-    } else if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
-        PathBuf::from(home).join(".config")
-    } else {
+    let Some(dir) = paths::config_dir() else {
         return Ok(None);
     };
-    let path = base.join("prowl").join("config");
+    let path = dir.join("config");
     match std::fs::read_to_string(&path) {
         Ok(text) => Ok(Some((path, text))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),

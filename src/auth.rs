@@ -4,6 +4,7 @@
 //! environment variables, the OS keyring or a chmod-600 file fallback, or —
 //! interactively — the OAuth device flow.
 
+use crate::paths;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::io::IsTerminal;
@@ -169,14 +170,7 @@ fn keyring_set(token: &str) -> Result<()> {
 }
 
 fn token_file() -> Option<std::path::PathBuf> {
-    let base = if let Ok(dir) = std::env::var("XDG_CONFIG_HOME") {
-        std::path::PathBuf::from(dir)
-    } else if let Ok(appdata) = std::env::var("APPDATA") {
-        std::path::PathBuf::from(appdata)
-    } else {
-        std::path::PathBuf::from(std::env::var("HOME").ok()?).join(".config")
-    };
-    Some(base.join("prowl").join("token"))
+    Some(paths::config_dir()?.join("token"))
 }
 
 fn file_get() -> Option<String> {

@@ -5,6 +5,7 @@
 use crate::Sections;
 use crate::cli::OpenSort;
 use crate::github::Repo;
+use crate::paths;
 use crate::prs;
 use crate::timefmt;
 use serde::{Deserialize, Serialize};
@@ -31,19 +32,8 @@ struct CacheRef<'a> {
     sections: &'a Sections,
 }
 
-fn cache_dir() -> Option<PathBuf> {
-    let base = if let Ok(d) = std::env::var("XDG_CACHE_HOME") {
-        PathBuf::from(d)
-    } else if let Ok(d) = std::env::var("LOCALAPPDATA") {
-        PathBuf::from(d)
-    } else {
-        PathBuf::from(std::env::var("HOME").ok()?).join(".cache")
-    };
-    Some(base.join("prowl"))
-}
-
 fn cache_file(repo: &Repo) -> Option<PathBuf> {
-    Some(cache_dir()?.join(format!("{}_{}.json", repo.owner, repo.name)))
+    Some(paths::cache_dir()?.join(format!("{}_{}.json", repo.owner, repo.name)))
 }
 
 /// Load the cached sections for `repo`, if any (and matching the layout).

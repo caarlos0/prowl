@@ -171,11 +171,12 @@ login are unaffected. `0` disables the limit.
 
 ## Configuration
 
-prowl reads a config file once at startup, from the first of these that is set:
+prowl reads a config file once at startup. It uses the first non-empty variable
+in this order:
 
 1. `$XDG_CONFIG_HOME/prowl/config`
 2. `$APPDATA/prowl/config`
-3. `~/.config/prowl/config`
+3. `$HOME/.config/prowl/config`
 
 Write one setting per line: a long flag name without `--`, a space, and its
 value.
