@@ -637,18 +637,22 @@ pub fn mine_search(repo: &Repo, me: &str, sort: OpenSort, no_draft: bool) -> Str
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+pub(crate) struct MineQueryOptions {
+    pub(crate) sort: OpenSort,
+    pub(crate) no_draft: bool,
+    pub(crate) required_only: bool,
+}
+
 pub(crate) fn fetch_my_prs_with_context_memo(
     client: &Client,
     repo: &Repo,
     me: &str,
-    sort: OpenSort,
-    no_draft: bool,
-    required_only: bool,
+    options: MineQueryOptions,
     context_cache: &mut RequiredContextCache,
     memo: Option<&mut RequiredContextMemo>,
 ) -> Result<GraphqlData<Vec<PrNode>>> {
-    let q = mine_search(repo, me, sort, no_draft);
+    let q = mine_search(repo, me, options.sort, options.no_draft);
     let include_default_branch_ref = context_cache.default_branch_ref_id.is_none();
     let (data, errors): (MineData, _) = client.graphql_with_errors(
         MINE_QUERY,
@@ -688,7 +692,7 @@ pub(crate) fn fetch_my_prs_with_context_memo(
         client,
         repo,
         &q,
-        required_only,
+        options.required_only,
         context_cache,
         memo,
         GraphqlData {
@@ -724,12 +728,10 @@ impl<'a> MergedSearch<'a> {
 }
 
 pub(crate) struct MineSectionRequest<'a> {
-    pub sort: OpenSort,
-    pub no_draft: bool,
-    pub required_only: bool,
-    pub include_mine: bool,
-    pub include_queue: bool,
-    pub merged: Option<MergedSearch<'a>>,
+    pub(crate) mine: MineQueryOptions,
+    pub(crate) include_mine: bool,
+    pub(crate) include_queue: bool,
+    pub(crate) merged: Option<MergedSearch<'a>>,
 }
 
 struct MineQueueOptions<'a> {
@@ -749,14 +751,12 @@ pub(crate) fn fetch_mine_sections_with_context_memo(
     memo: Option<&mut RequiredContextMemo>,
 ) -> Result<MineSectionResults> {
     let MineSectionRequest {
-        sort,
-        no_draft,
-        required_only,
+        mine,
         include_mine,
         include_queue,
         merged: merged_search,
     } = request;
-    let q = mine_search(repo, me, sort, no_draft);
+    let q = mine_search(repo, me, mine.sort, mine.no_draft);
     let (data, errors) = client.graphql_with_errors::<serde_json::Value>(
         MINE_QUERY,
         serde_json::json!({
@@ -780,7 +780,7 @@ pub(crate) fn fetch_mine_sections_with_context_memo(
         &errors,
         MineQueueOptions {
             q: &q,
-            required_only,
+            required_only: mine.required_only,
             include_mine,
             include_queue,
             merged: merged_search,
@@ -793,7 +793,7 @@ pub(crate) struct WatchQueryOptions<'a> {
     pub(crate) requested_qualifier: &'a str,
     pub(crate) since: &'a str,
     pub(crate) merged_limit: usize,
-    pub(crate) no_draft: bool,
+    pub(crate) mine: MineQueryOptions,
     pub(crate) include_mine: bool,
     pub(crate) include_queue: bool,
     pub(crate) mine_merged: Option<MergedSearch<'a>>,
@@ -804,18 +804,15 @@ pub(crate) struct MineReviewsQueueResults {
     pub(crate) reviews: ReviewsAndMerged,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn fetch_mine_queue_reviews_with_context_memo(
     client: &Client,
     repo: &Repo,
     me: &str,
-    sort: OpenSort,
-    required_only: bool,
     context_cache: &mut RequiredContextCache,
     options: WatchQueryOptions<'_>,
     memo: Option<&mut RequiredContextMemo>,
 ) -> Result<MineReviewsQueueResults> {
-    let q = mine_search(repo, me, sort, options.no_draft);
+    let q = mine_search(repo, me, options.mine.sort, options.mine.no_draft);
     let (requested, reviewed) = reviews_searches(repo, me, options.requested_qualifier);
     let (data, errors) = client.graphql_with_errors::<serde_json::Value>(
         WATCH_MINE_REVIEWS_QUERY,
@@ -845,7 +842,7 @@ pub(crate) fn fetch_mine_queue_reviews_with_context_memo(
         &mine_errors,
         MineQueueOptions {
             q: &q,
-            required_only,
+            required_only: options.mine.required_only,
             include_mine: options.include_mine,
             include_queue: options.include_queue,
             merged: options.mine_merged,
@@ -905,12 +902,14 @@ fn parse_mine_queue_response(
         .cloned()
         .unwrap_or(serde_json::Value::Null);
     let queue = include_queue.then(|| {
+        if let Some(error) = &context_error {
+            return Err(anyhow!("{error}"));
+        }
         fetch_queue_result(
             client,
             merge_queue,
             queue_error,
             errors,
-            context_error.as_deref(),
             required_only,
             context_cache,
             memo.as_deref_mut(),
@@ -955,20 +954,15 @@ fn parse_mine_queue_response(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn fetch_queue_result(
     client: &Client,
     merge_queue: serde_json::Value,
     queue_error: Option<anyhow::Error>,
     errors: &[GqlError],
-    context_error: Option<&str>,
     required_only: bool,
     context_cache: &mut RequiredContextCache,
     memo: Option<&mut RequiredContextMemo>,
 ) -> Result<QueueSectionData> {
-    if let Some(error) = context_error {
-        return Err(anyhow!("{error}"));
-    }
     let (mut nodes, eta) = match serde_json::from_value::<Option<MergeQueue>>(merge_queue)
         .context("parsing merge queue")
     {
@@ -2748,9 +2742,11 @@ mod tests {
             "me",
             &mut cache,
             MineSectionRequest {
-                sort: OpenSort::Updated,
-                no_draft: false,
-                required_only: false,
+                mine: MineQueryOptions {
+                    sort: OpenSort::Updated,
+                    no_draft: false,
+                    required_only: false,
+                },
                 include_mine: true,
                 include_queue: false,
                 merged: Some(MergedSearch::new(
