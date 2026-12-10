@@ -9,16 +9,18 @@ use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct CommitStats {
-    /// False when the stats could not be computed (kept best-effort so a
-    /// failure here never takes down the rest of the dashboard).
-    pub available: bool,
-    /// My work heading into the next, still-unreleased version; `None` when
-    /// it was not counted.
-    pub upcoming: Option<Bucket>,
-    /// The most recent stable releases (newest first), with unavailable counts
-    /// left as `None`.
-    pub releases: Vec<Release>,
+pub enum CommitStats {
+    /// The stats could not be computed (kept best-effort so a failure here
+    /// never takes down the rest of the dashboard).
+    Unavailable,
+    Available {
+        /// My work heading into the next, still-unreleased version; `None`
+        /// when it was not counted.
+        upcoming: Option<Bucket>,
+        /// The most recent stable releases (newest first), with unavailable
+        /// counts left as `None`.
+        releases: Vec<Release>,
+    },
 }
 
 /// My commit count for one version (upcoming or released), plus the link target
@@ -125,11 +127,11 @@ impl FetchError {
 
 impl CommitStats {
     pub fn unavailable() -> CommitStats {
-        CommitStats {
-            available: false,
-            upcoming: None,
-            releases: Vec::new(),
-        }
+        CommitStats::Unavailable
+    }
+
+    pub fn is_available(&self) -> bool {
+        matches!(self, Self::Available { .. })
     }
 }
 
@@ -461,15 +463,7 @@ pub fn fetch(
         });
     }
 
-    Ok((
-        CommitStats {
-            available: true,
-            upcoming,
-            releases,
-        },
-        map,
-        errors,
-    ))
+    Ok((CommitStats::Available { upcoming, releases }, map, errors))
 }
 
 #[cfg(test)]
@@ -663,10 +657,12 @@ mod tests {
 
             let (stats, map, errors) = fetch(&client, &repo, "me", Some("main"), false).unwrap();
 
-            assert!(stats.available);
-            assert_eq!(stats.upcoming.as_ref().unwrap().count.mine, 0);
-            assert_eq!(stats.releases.len(), 4);
-            for (index, release) in stats.releases.iter().enumerate() {
+            let CommitStats::Available { upcoming, releases } = stats else {
+                panic!("expected available commit stats");
+            };
+            assert_eq!(upcoming.as_ref().unwrap().count.mine, 0);
+            assert_eq!(releases.len(), 4);
+            for (index, release) in releases.iter().enumerate() {
                 assert_eq!(
                     release.count.is_some(),
                     index != failed_index,
@@ -695,13 +691,12 @@ mod tests {
 
         let (stats, map, errors) = fetch(&client, &repo, "me", Some("main"), false).unwrap();
 
-        assert!(stats.upcoming.is_none());
-        assert!(stats.releases[0].count.is_none());
-        assert!(
-            stats.releases[1..]
-                .iter()
-                .all(|release| release.count.is_some())
-        );
+        let CommitStats::Available { upcoming, releases } = stats else {
+            panic!("expected available commit stats");
+        };
+        assert!(upcoming.is_none());
+        assert!(releases[0].count.is_none());
+        assert!(releases[1..].iter().all(|release| release.count.is_some()));
         assert!(!map.is_complete());
         assert_eq!(map.get(&10).map(|release| release.tag.as_str()), Some("v1"));
         assert!(
@@ -753,7 +748,10 @@ mod tests {
 
         let (stats, map, errors) = fetch(&client, &repo, "me", Some("main"), false).unwrap();
 
-        assert!(stats.releases[0].count.unwrap().capped);
+        let CommitStats::Available { releases, .. } = stats else {
+            panic!("expected available commit stats");
+        };
+        assert!(releases[0].count.unwrap().capped);
         assert!(!map.is_complete());
         assert!(errors.is_empty());
         assert_eq!(fake.requests().len(), 6);
@@ -791,9 +789,11 @@ mod tests {
 
         let (stats, map, errors) = fetch(&client, &repo, "me", Some("main"), false).unwrap();
 
-        assert!(stats.available);
-        assert!(stats.upcoming.is_none());
-        assert!(stats.releases.iter().all(|release| release.count.is_some()));
+        let CommitStats::Available { upcoming, releases } = stats else {
+            panic!("expected available commit stats");
+        };
+        assert!(upcoming.is_none());
+        assert!(releases.iter().all(|release| release.count.is_some()));
         assert!(map.is_complete());
         assert!(matches!(errors.as_slice(), [FetchError::Upcoming(_)]));
         assert_eq!(fake.requests().len(), 6);
@@ -815,7 +815,10 @@ mod tests {
 
         let (stats, map, errors) = fetch(&client, &repo, "me", Some("main"), false).unwrap();
 
-        assert!(stats.releases.iter().all(|release| release.count.is_none()));
+        let CommitStats::Available { releases, .. } = stats else {
+            panic!("expected available commit stats");
+        };
+        assert!(releases.iter().all(|release| release.count.is_none()));
         assert!(!map.is_complete());
         assert_eq!(fake.requests().len(), 3);
         assert_eq!(errors.len(), 4);
@@ -916,9 +919,11 @@ mod tests {
 
         let (stats, map, errors) = fetch(&client, &repo, "me", Some("main"), false).unwrap();
 
-        assert!(stats.available);
-        assert!(stats.upcoming.is_none());
-        assert_eq!(stats.releases, Vec::<Release>::new());
+        let CommitStats::Available { upcoming, releases } = stats else {
+            panic!("expected available commit stats");
+        };
+        assert!(upcoming.is_none());
+        assert_eq!(releases, Vec::<Release>::new());
         assert!(map.is_complete());
         assert!(matches!(errors.as_slice(), [FetchError::Upcoming(_)]));
         assert_eq!(fake.requests().len(), 3);

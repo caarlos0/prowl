@@ -1,20 +1,37 @@
 {
-  "version": 19,
+  "version": 20,
   "required": true,
   "saved_at": "12:34:56",
   "sections": {
     "merged": [
       {
         "number": 101,
-        "title": "Merged PR title",
-        "branch": "feat/merged-branch",
+        "title": "Merged PR shipped",
+        "branch": "feat/merged-shipped",
         "url": "https://github.com/owner/repo/pull/101",
         "release": {
-          "tag": "v1.0.0",
-          "url": "https://github.com/owner/repo/releases/tag/v1.0.0"
+          "Shipped": {
+            "tag": "v1.0.0",
+            "url": "https://github.com/owner/repo/releases/tag/v1.0.0"
+          }
         },
-        "release_unknown": true,
         "merged_at": "2026-03-31T14:00:00Z"
+      },
+      {
+        "number": 102,
+        "title": "Merged PR unshipped",
+        "branch": "feat/merged-unshipped",
+        "url": "https://github.com/owner/repo/pull/102",
+        "release": "Unshipped",
+        "merged_at": "2026-04-01T14:00:00Z"
+      },
+      {
+        "number": 103,
+        "title": "Merged PR unknown",
+        "branch": "feat/merged-unknown",
+        "url": "https://github.com/owner/repo/pull/103",
+        "release": "Unknown",
+        "merged_at": "2026-04-02T14:00:00Z"
       }
     ],
     "queue": [
@@ -126,25 +143,26 @@
       }
     ],
     "commits": {
-      "available": true,
-      "upcoming": {
-        "count": {
-          "mine": 7,
-          "capped": true
-        },
-        "url": "https://github.com/owner/repo/compare/v1.0.0...main"
-      },
-      "releases": [
-        {
-          "tag": "v1.0.0",
+      "Available": {
+        "upcoming": {
           "count": {
-            "mine": 12,
-            "capped": false
+            "mine": 7,
+            "capped": true
           },
-          "url": "https://github.com/owner/repo/releases/tag/v1.0.0",
-          "published_at": "2026-03-31T15:30:00Z"
-        }
-      ]
+          "url": "https://github.com/owner/repo/compare/v1.0.0...main"
+        },
+        "releases": [
+          {
+            "tag": "v1.0.0",
+            "count": {
+              "mine": 12,
+              "capped": false
+            },
+            "url": "https://github.com/owner/repo/releases/tag/v1.0.0",
+            "published_at": "2026-03-31T15:30:00Z"
+          }
+        ]
+      }
     },
     "reviews": [
       {

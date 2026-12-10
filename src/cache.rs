@@ -15,8 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Bump when the cached data model changes; older versions need explicit support.
-const VERSION: u32 = 19;
-const UNFILTERED_MERGED_VERSION: u32 = 18;
+const VERSION: u32 = 20;
 const MAX_TEMP_ATTEMPTS: usize = 32;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -52,9 +51,6 @@ fn parse(bytes: &[u8], required: bool, sort_open: OpenSort) -> Option<Cached> {
     if !compatible(&cached, required) {
         return None;
     }
-    if cached.version == UNFILTERED_MERGED_VERSION {
-        cached.sections.merged = None;
-    }
     if let Some(rows) = &mut cached.sections.prs {
         prs::sort_rows(rows, sort_open);
     }
@@ -62,7 +58,7 @@ fn parse(bytes: &[u8], required: bool, sort_open: OpenSort) -> Option<Cached> {
 }
 
 fn compatible(cached: &Cached, required: bool) -> bool {
-    matches!(cached.version, VERSION | UNFILTERED_MERGED_VERSION) && cached.required == required
+    cached.version == VERSION && cached.required == required
 }
 
 fn temp_file_path(dir: &Path, pid: u32, seq: u64) -> PathBuf {
@@ -255,35 +251,101 @@ mod tests {
     }
 
     #[test]
-    fn prior_cache_keeps_other_sections_but_discards_unfiltered_merged_rows() {
-        let sections = Sections {
-            merged: Some(Vec::new()),
-            reviewed_merged: Some(Vec::new()),
-            ..Sections::EMPTY
-        };
-        let encoded = serde_json::to_vec(&CacheRef {
-            version: UNFILTERED_MERGED_VERSION,
-            required: false,
-            saved_at: "12:00:00",
-            sections: &sections,
-        })
-        .unwrap();
-        let cached = parse(&encoded, false, OpenSort::Updated).unwrap();
-        assert!(cached.sections.merged.is_none());
-        assert_eq!(cached.sections.reviewed_merged, sections.reviewed_merged);
+    fn older_cache_versions_are_invalidated() {
+        for version in [17, 18, 19] {
+            let encoded = serde_json::to_vec(&CacheRef {
+                version,
+                required: false,
+                saved_at: "12:00:00",
+                sections: &Sections::EMPTY,
+            })
+            .unwrap();
+            for &sort in <OpenSort as clap::ValueEnum>::value_variants() {
+                assert!(parse(&encoded, false, sort).is_none(), "version {version}");
+            }
+        }
     }
 
     #[test]
-    fn older_cache_versions_are_invalidated() {
-        let encoded = serde_json::to_vec(&CacheRef {
-            version: UNFILTERED_MERGED_VERSION - 1,
-            required: false,
-            saved_at: "12:00:00",
-            sections: &Sections::EMPTY,
-        })
-        .unwrap();
-        for &sort in <OpenSort as clap::ValueEnum>::value_variants() {
-            assert!(parse(&encoded, false, sort).is_none());
+    fn cached_release_status_and_commit_stats_variants_round_trip() {
+        let merged = vec![
+            crate::merged::MergedRow {
+                number: 1,
+                title: "shipped".into(),
+                branch: "b/1".into(),
+                url: "https://example.com/pull/1".into(),
+                release: crate::merged::ReleaseStatus::Shipped(crate::commits::ReleaseRef {
+                    tag: "v1.0.0".into(),
+                    url: "https://example.com/releases/tag/v1.0.0".into(),
+                }),
+                merged_at: Some("2026-06-19T00:00:00Z".into()),
+            },
+            crate::merged::MergedRow {
+                number: 2,
+                title: "unshipped".into(),
+                branch: "b/2".into(),
+                url: "https://example.com/pull/2".into(),
+                release: crate::merged::ReleaseStatus::Unshipped,
+                merged_at: Some("2026-06-18T00:00:00Z".into()),
+            },
+            crate::merged::MergedRow {
+                number: 3,
+                title: "unknown".into(),
+                branch: "b/3".into(),
+                url: "https://example.com/pull/3".into(),
+                release: crate::merged::ReleaseStatus::Unknown,
+                merged_at: Some("2026-06-17T00:00:00Z".into()),
+            },
+        ];
+
+        for commits in [
+            Some(crate::commits::CommitStats::Unavailable),
+            Some(crate::commits::CommitStats::Available {
+                upcoming: Some(crate::commits::Bucket {
+                    count: crate::commits::Count {
+                        mine: 3,
+                        capped: false,
+                    },
+                    url: "https://example.com/compare/v1.0.0...main".into(),
+                }),
+                releases: vec![
+                    crate::commits::Release {
+                        tag: "v1.0.0".into(),
+                        count: Some(crate::commits::Count {
+                            mine: 5,
+                            capped: true,
+                        }),
+                        url: "https://example.com/releases/tag/v1.0.0".into(),
+                        published_at: Some("2026-06-10T00:00:00Z".into()),
+                    },
+                    crate::commits::Release {
+                        tag: "v0.9.0".into(),
+                        count: None,
+                        url: "https://example.com/releases/tag/v0.9.0".into(),
+                        published_at: None,
+                    },
+                ],
+            }),
+            Some(crate::commits::CommitStats::Available {
+                upcoming: None,
+                releases: Vec::new(),
+            }),
+        ] {
+            let sections = Sections {
+                merged: Some(merged.clone()),
+                commits,
+                ..Sections::EMPTY
+            };
+            let encoded = serde_json::to_vec(&CacheRef {
+                version: VERSION,
+                required: false,
+                saved_at: "12:00:00",
+                sections: &sections,
+            })
+            .unwrap();
+            let cached = parse(&encoded, false, OpenSort::Updated).unwrap();
+            assert_eq!(cached.sections.merged, sections.merged);
+            assert_eq!(cached.sections.commits, sections.commits);
         }
     }
 
@@ -483,24 +545,41 @@ mod tests {
 
     fn golden_sections() -> Sections {
         use crate::commits::{Bucket, CommitStats, Count, Release, ReleaseRef};
-        use crate::merged::MergedRow;
+        use crate::merged::{MergedRow, ReleaseStatus};
         use crate::queue::QueueRow;
         use crate::reviews::ReviewedMergedRow;
         use crate::status::Checks;
 
         Sections {
-            merged: Some(vec![MergedRow {
-                number: 101,
-                title: "Merged PR title".into(),
-                branch: "feat/merged-branch".into(),
-                url: "https://github.com/owner/repo/pull/101".into(),
-                release: Some(ReleaseRef {
-                    tag: "v1.0.0".into(),
-                    url: "https://github.com/owner/repo/releases/tag/v1.0.0".into(),
-                }),
-                release_unknown: true,
-                merged_at: Some("2026-03-31T14:00:00Z".into()),
-            }]),
+            merged: Some(vec![
+                MergedRow {
+                    number: 101,
+                    title: "Merged PR shipped".into(),
+                    branch: "feat/merged-shipped".into(),
+                    url: "https://github.com/owner/repo/pull/101".into(),
+                    release: ReleaseStatus::Shipped(ReleaseRef {
+                        tag: "v1.0.0".into(),
+                        url: "https://github.com/owner/repo/releases/tag/v1.0.0".into(),
+                    }),
+                    merged_at: Some("2026-03-31T14:00:00Z".into()),
+                },
+                MergedRow {
+                    number: 102,
+                    title: "Merged PR unshipped".into(),
+                    branch: "feat/merged-unshipped".into(),
+                    url: "https://github.com/owner/repo/pull/102".into(),
+                    release: ReleaseStatus::Unshipped,
+                    merged_at: Some("2026-04-01T14:00:00Z".into()),
+                },
+                MergedRow {
+                    number: 103,
+                    title: "Merged PR unknown".into(),
+                    branch: "feat/merged-unknown".into(),
+                    url: "https://github.com/owner/repo/pull/103".into(),
+                    release: ReleaseStatus::Unknown,
+                    merged_at: Some("2026-04-02T14:00:00Z".into()),
+                },
+            ]),
             queue: Some(vec![QueueRow {
                 position: 1,
                 number: 201,
@@ -520,8 +599,7 @@ mod tests {
             }]),
             queue_next_eta: Some(420),
             prs: Some(golden_prs()),
-            commits: Some(CommitStats {
-                available: true,
+            commits: Some(CommitStats::Available {
                 upcoming: Some(Bucket {
                     count: Count {
                         mine: 7,
@@ -553,12 +631,23 @@ mod tests {
     }
 
     #[test]
-    fn golden_v19_schema_matches_fixture() {
+    fn golden_v20_schema_matches_fixture() {
+        use crate::merged::ReleaseStatus;
         use crate::status::{Approval, ReviewState, Status};
 
         let sections = golden_sections();
 
         // Exhaustive variant checks: adding a variant to any cached enum fails to compile.
+        let mut seen_release = [false; 3];
+        for row in sections.merged.as_ref().unwrap() {
+            match row.release {
+                ReleaseStatus::Shipped(_) => seen_release[0] = true,
+                ReleaseStatus::Unshipped => seen_release[1] = true,
+                ReleaseStatus::Unknown => seen_release[2] = true,
+            }
+        }
+        assert!(seen_release.into_iter().all(|seen| seen));
+
         let mut seen_status = [false; 4];
         let mut seen_approval = [false; 3];
         for row in sections.prs.as_ref().unwrap() {
@@ -588,7 +677,7 @@ mod tests {
         }
         assert!(seen_review_state.into_iter().all(|seen| seen));
 
-        let fixture_bytes = include_bytes!("../tests/fixtures/cache-v19.json");
+        let fixture_bytes = include_bytes!("../tests/fixtures/cache-v20.json");
         let fixture_value: serde_json::Value = serde_json::from_slice(fixture_bytes).unwrap();
         assert_eq!(fixture_value["version"].as_u64(), Some(u64::from(VERSION)));
 
@@ -689,7 +778,6 @@ mod tests {
     #[test]
     fn write_atomic_enforces_0600_under_restrictive_umask() {
         use std::os::unix::fs::PermissionsExt;
-        use std::process::Command;
 
         if let Some(target) = std::env::var_os("PROWL_TEST_UMASK_TARGET") {
             write_atomic(Path::new(&target), b"under-restrictive-umask").unwrap();
@@ -698,7 +786,7 @@ mod tests {
 
         let dir = TestTempDir::new();
         let target = dir.path().join("owner_repo.json");
-        let output = Command::new("sh")
+        let output = crate::cmd::command("sh")
             .arg("-c")
             .arg("umask 0477 && exec \"$1\" --exact cache::tests::write_atomic_enforces_0600_under_restrictive_umask")
             .arg("sh")

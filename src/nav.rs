@@ -65,7 +65,7 @@ impl Searchable for QueueRow {
 }
 impl Searchable for MergedRow {
     fn haystack(&self) -> String {
-        let tag = self.release.as_ref().map_or("", |x| x.tag.as_str());
+        let tag = self.release.shipped().map_or("", |x| x.tag.as_str());
         format!("#{} {} {} {}", self.number, self.title, self.branch, tag)
     }
     fn target(&self) -> Target<'_> {
@@ -145,13 +145,11 @@ fn prs_group<'a>(
 
 /// The "My Shipments" section's targets: the "upcoming" compare log (when there
 /// is one) then each release page, matched against the already-lowercased
-/// `query`. Empty when the release lookup failed (`available` is false).
+/// `query`. Empty when the release lookup failed (`CommitStats::Unavailable`).
 fn shipments<'a>(s: &'a Sections, query: &str) -> Vec<Target<'a>> {
     let mut targets = Vec::new();
-    if let Some(stats) = &s.commits
-        && stats.available
-    {
-        if let Some(b) = &stats.upcoming
+    if let Some(CommitStats::Available { upcoming, releases }) = &s.commits {
+        if let Some(b) = upcoming
             && hit("upcoming", query)
         {
             targets.push(Target {
@@ -161,8 +159,7 @@ fn shipments<'a>(s: &'a Sections, query: &str) -> Vec<Target<'a>> {
             });
         }
         targets.extend(
-            stats
-                .releases
+            releases
                 .iter()
                 .filter(|r| hit(&r.tag, query))
                 .map(|r| Target {
@@ -306,18 +303,16 @@ fn matching<T: Searchable + Clone>(rows: &[T], query: &str) -> Vec<T> {
 /// Filter the shipments: releases by tag, the "upcoming" bucket by the literal
 /// "upcoming" (so it drops out of a tag search).
 fn filter_commits(stats: &CommitStats, query_lower: &str) -> CommitStats {
-    CommitStats {
-        available: stats.available,
-        upcoming: stats
-            .upcoming
-            .clone()
-            .filter(|_| hit("upcoming", query_lower)),
-        releases: stats
-            .releases
-            .iter()
-            .filter(|release| hit(&release.tag, query_lower))
-            .cloned()
-            .collect(),
+    match stats {
+        CommitStats::Unavailable => CommitStats::Unavailable,
+        CommitStats::Available { upcoming, releases } => CommitStats::Available {
+            upcoming: upcoming.clone().filter(|_| hit("upcoming", query_lower)),
+            releases: releases
+                .iter()
+                .filter(|release| hit(&release.tag, query_lower))
+                .cloned()
+                .collect(),
+        },
     }
 }
 
@@ -403,8 +398,7 @@ mod tests {
             title: format!("m {n}"),
             branch: format!("b/{n}"),
             url: format!("https://m/{n}"),
-            release: None,
-            release_unknown: false,
+            release: crate::merged::ReleaseStatus::Unshipped,
             merged_at: None,
         }
     }
@@ -438,8 +432,7 @@ mod tests {
         s.prs = Some(vec![pr(1), pr(2)]);
         s.queue = Some(vec![queued(3)]);
         s.merged = Some(vec![merged(4)]);
-        s.commits = Some(CommitStats {
-            available: true,
+        s.commits = Some(CommitStats::Available {
             upcoming: Some(bucket("https://up")),
             releases: vec![Release {
                 tag: "v1".into(),
@@ -481,11 +474,7 @@ mod tests {
         let mut s = empty();
         s.prs = Some(vec![pr(1)]);
         // No "upcoming" commits and stats marked unavailable -> no shipment targets.
-        s.commits = Some(CommitStats {
-            available: false,
-            upcoming: None,
-            releases: vec![],
-        });
+        s.commits = Some(CommitStats::Unavailable);
         assert_eq!(targets(View::Mine, &s, ""), vec!["https://pr/1"]);
     }
 
@@ -686,8 +675,7 @@ mod tests {
         s.prs = Some(vec![pr(1), pr(2)]); // titles "pr 1" / "pr 2"
         s.queue = Some(vec![queued(3)]); // author "me"
         s.merged = Some(vec![merged(4)]);
-        s.commits = Some(CommitStats {
-            available: true,
+        s.commits = Some(CommitStats::Available {
             upcoming: Some(bucket("https://up")),
             releases: vec![Release {
                 tag: "v1.5.0".into(),
@@ -732,8 +720,7 @@ mod tests {
         s.prs = Some(vec![pr(1), pr(2)]);
         s.queue = Some(vec![queued(3)]);
         s.merged = Some(vec![merged(4), merged(5)]);
-        s.commits = Some(CommitStats {
-            available: true,
+        s.commits = Some(CommitStats::Available {
             upcoming: Some(bucket("https://up")),
             releases: vec![Release {
                 tag: "v1".into(),

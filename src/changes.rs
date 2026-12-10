@@ -10,10 +10,8 @@ use std::collections::{HashMap, HashSet};
 /// The bell-relevant state of one refresh.
 #[derive(Debug, Default, Clone)]
 pub struct Tracker {
-    open_status: HashMap<i64, Option<Status>>,
-    merged: HashSet<i64>,
-    open_known: bool,
-    merged_known: bool,
+    open_status: Option<HashMap<i64, Option<Status>>>,
+    merged: Option<HashSet<i64>>,
 }
 
 /// Changed PRs, used for both a refresh's events and accumulated unread markers.
@@ -45,14 +43,8 @@ impl Changes {
 impl Tracker {
     pub fn build(open: Option<&[PrRow]>, merged: Option<&[MergedRow]>) -> Tracker {
         Tracker {
-            open_status: open
-                .unwrap_or(&[])
-                .iter()
-                .map(|r| (r.number, r.status))
-                .collect(),
-            merged: merged.unwrap_or(&[]).iter().map(|r| r.number).collect(),
-            open_known: open.is_some(),
-            merged_known: merged.is_some(),
+            open_status: open.map(|rows| rows.iter().map(|r| (r.number, r.status)).collect()),
+            merged: merged.map(|rows| rows.iter().map(|r| r.number).collect()),
         }
     }
 
@@ -69,21 +61,17 @@ impl Tracker {
     /// in `merged` for the first time counts as newly merged when both snapshots
     /// contain a valid merged baseline.
     pub fn diff(&self, prev: &Tracker) -> Changes {
-        let status_changed = if self.open_known && prev.open_known {
-            self.open_status
+        let status_changed = match (&self.open_status, &prev.open_status) {
+            (Some(current), Some(previous)) => current
                 .iter()
-                .filter(
-                    |(num, status)| matches!(prev.open_status.get(num), Some(p) if p != *status),
-                )
+                .filter(|(num, status)| matches!(previous.get(num), Some(p) if p != *status))
                 .map(|(num, _)| *num)
-                .collect()
-        } else {
-            HashSet::new()
+                .collect(),
+            _ => HashSet::new(),
         };
-        let newly_merged = if self.merged_known && prev.merged_known {
-            self.merged.difference(&prev.merged).copied().collect()
-        } else {
-            HashSet::new()
+        let newly_merged = match (&self.merged, &prev.merged) {
+            (Some(current), Some(previous)) => current.difference(previous).copied().collect(),
+            _ => HashSet::new(),
         };
         Changes {
             status_changed,
@@ -98,22 +86,10 @@ impl Tracker {
         merged: bool,
     ) {
         if open {
-            if let Some(previous) = previous.filter(|tracker| tracker.open_known) {
-                self.open_status.clone_from(&previous.open_status);
-                self.open_known = true;
-            } else {
-                self.open_status.clear();
-                self.open_known = false;
-            }
+            self.open_status = previous.and_then(|tracker| tracker.open_status.clone());
         }
         if merged {
-            if let Some(previous) = previous.filter(|tracker| tracker.merged_known) {
-                self.merged.clone_from(&previous.merged);
-                self.merged_known = true;
-            } else {
-                self.merged.clear();
-                self.merged_known = false;
-            }
+            self.merged = previous.and_then(|tracker| tracker.merged.clone());
         }
     }
 }
@@ -147,8 +123,7 @@ mod tests {
             title: format!("PR {number}"),
             branch: format!("b/{number}"),
             url: format!("https://x/{number}"),
-            release: None,
-            release_unknown: false,
+            release: crate::merged::ReleaseStatus::Unshipped,
             merged_at: Some("2026-06-19T00:00:00Z".to_string()),
         }
     }

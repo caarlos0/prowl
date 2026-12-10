@@ -20,7 +20,7 @@ use prowl::Ui;
 use prowl::changes::Changes;
 use prowl::cli::{Cli, View};
 use prowl::commits::{Bucket, CommitStats, Count, Release, ReleaseRef};
-use prowl::merged::MergedRow;
+use prowl::merged::{MergedRow, ReleaseStatus};
 use prowl::prs::PrRow;
 use prowl::queue::QueueRow;
 use prowl::reviews::{ReviewRow, ReviewedMergedRow};
@@ -97,11 +97,12 @@ fn merged(number: i64, title: &str, release: Option<&str>, merged_mins: i64) -> 
         title: title.into(),
         branch: format!("merged/pr-{number}"),
         url: url(number),
-        release: release.map(|tag| ReleaseRef {
-            tag: tag.into(),
-            url: release_url(tag),
+        release: release.map_or(ReleaseStatus::Unshipped, |tag| {
+            ReleaseStatus::Shipped(ReleaseRef {
+                tag: tag.into(),
+                url: release_url(tag),
+            })
         }),
-        release_unknown: false,
         merged_at: ago(merged_mins),
     }
 }
@@ -214,8 +215,7 @@ fn sections() -> prowl::Sections {
                 6_100,
             ),
         ]),
-        commits: Some(CommitStats {
-            available: true,
+        commits: Some(CommitStats::Available {
             upcoming: Some(bucket(
                 9,
                 format!("https://github.com/{REPO}/compare/v1.4.0...main"),
@@ -427,8 +427,11 @@ fn scroll_frames(sections: &prowl::Sections, mut ui: Ui, changes: &Changes) {
                     .count()
             }) + sections.queue.as_ref().map_or(0, Vec::len)
                 + sections.merged.as_ref().map_or(0, Vec::len)
-                + sections.commits.as_ref().map_or(0, |stats| {
-                    usize::from(stats.upcoming.is_some()) + stats.releases.len()
+                + sections.commits.as_ref().map_or(0, |stats| match stats {
+                    CommitStats::Unavailable => 0,
+                    CommitStats::Available { upcoming, releases } => {
+                        usize::from(upcoming.is_some()) + releases.len()
+                    }
                 })
         }
         View::Reviews => {
