@@ -86,7 +86,7 @@ macro_rules! mine_search {
       }
     }
   }
-  mineMerged: search(type: ISSUE, first: $mergedLimit, query: $mineMerged) @include(if: $includeMineMerged) { nodes { ...merged } }
+  mineMerged: search(type: ISSUE, first: $mergedLimit, query: $mineMerged) @include(if: $includeMineMerged) { pageInfo { hasNextPage endCursor } nodes { ...merged } }
 "#
     };
 }
@@ -113,7 +113,7 @@ macro_rules! review_fragment {
 macro_rules! merged_fragment {
     () => {
         "fragment merged on PullRequest {
-  number title url headRefName mergedAt author { login }
+  number title url headRefName baseRefName mergedAt author { login }
 }"
     };
 }
@@ -706,13 +706,30 @@ pub(crate) struct MineSectionResults {
 
 pub(crate) type QueueSectionData = GraphqlData<(Vec<QueueEntryNode>, Option<i64>)>;
 
+#[derive(Clone, Copy)]
+pub(crate) struct MergedSearch<'a> {
+    pub(crate) query: &'a str,
+    pub(crate) expected_base: &'a str,
+    pub(crate) limit: usize,
+}
+
+impl<'a> MergedSearch<'a> {
+    pub(crate) fn new(query: &'a str, expected_base: &'a str, limit: usize) -> Self {
+        Self {
+            query,
+            expected_base,
+            limit,
+        }
+    }
+}
+
 pub(crate) struct MineSectionRequest<'a> {
     pub sort: OpenSort,
     pub no_draft: bool,
     pub required_only: bool,
     pub include_mine: bool,
     pub include_queue: bool,
-    pub merged: Option<(&'a str, usize)>,
+    pub merged: Option<MergedSearch<'a>>,
 }
 
 struct MineQueueOptions<'a> {
@@ -720,7 +737,7 @@ struct MineQueueOptions<'a> {
     required_only: bool,
     include_mine: bool,
     include_queue: bool,
-    include_merged: bool,
+    merged: Option<MergedSearch<'a>>,
 }
 
 pub(crate) fn fetch_mine_sections_with_context_memo(
@@ -750,8 +767,8 @@ pub(crate) fn fetch_mine_sections_with_context_memo(
             "includeDefaultBranchRef": include_queue || context_cache.default_branch_ref_id.is_none(),
             "includeQueue": include_queue,
             "includeMine": include_mine,
-            "mineMerged": merged_search.map_or("", |(query, _)| query),
-            "mergedLimit": merged_search.map_or(1, |(_, limit)| limit.clamp(1, 100)),
+            "mineMerged": merged_search.map_or("", |search| search.query),
+            "mergedLimit": merged_search.map_or(1, |search| search.limit.clamp(1, 100)),
             "includeMineMerged": merged_search.is_some(),
         }),
     )?;
@@ -766,7 +783,7 @@ pub(crate) fn fetch_mine_sections_with_context_memo(
             required_only,
             include_mine,
             include_queue,
-            include_merged: merged_search.is_some(),
+            merged: merged_search,
         },
         memo,
     ))
@@ -779,7 +796,7 @@ pub(crate) struct WatchQueryOptions<'a> {
     pub(crate) no_draft: bool,
     pub(crate) include_mine: bool,
     pub(crate) include_queue: bool,
-    pub(crate) mine_merged_query: Option<&'a str>,
+    pub(crate) mine_merged: Option<MergedSearch<'a>>,
 }
 
 pub(crate) struct MineReviewsQueueResults {
@@ -814,9 +831,9 @@ pub(crate) fn fetch_mine_queue_reviews_with_context_memo(
             "requested": requested,
             "reviewed": reviewed,
             "reviewedMerged": reviewed_merged_search(repo, me, options.since),
-            "mineMerged": options.mine_merged_query.unwrap_or_default(),
+            "mineMerged": options.mine_merged.map_or("", |search| search.query),
             "mergedLimit": options.merged_limit.clamp(1, 100),
-            "includeMineMerged": options.mine_merged_query.is_some(),
+            "includeMineMerged": options.mine_merged.is_some(),
         }),
     )?;
     let mine_errors = alias_errors(&errors, MINE_QUERY_ROOTS, WATCH_QUERY_ROOTS);
@@ -831,7 +848,7 @@ pub(crate) fn fetch_mine_queue_reviews_with_context_memo(
             required_only,
             include_mine: options.include_mine,
             include_queue: options.include_queue,
-            include_merged: options.mine_merged_query.is_some(),
+            merged: options.mine_merged,
         },
         memo,
     );
@@ -853,12 +870,16 @@ fn parse_mine_queue_response(
         required_only,
         include_mine,
         include_queue,
-        include_merged,
+        merged,
     } = options;
     let mine_error = mine_queue_graphql_error(errors, false);
     let queue_error = mine_queue_graphql_error(errors, true);
 
-    let merged = include_merged.then(|| merged_alias(data, errors, "mineMerged", MINE_QUERY_ROOTS));
+    let merged = merged.map(|search| {
+        let first_page =
+            merged_alias_page::<PagedMergedNodes>(data, errors, "mineMerged", MINE_QUERY_ROOTS)?;
+        collect_merged_pages(client, search, first_page)
+    });
     let repository = data.get("repository").filter(|value| !value.is_null());
     let default_branch_ref = repository
         .and_then(|repository| repository.get("defaultBranchRef"))
@@ -1808,12 +1829,26 @@ pub struct MergedNodes {
 }
 
 #[derive(Debug, Deserialize)]
+struct PagedMergedData {
+    search: PagedMergedNodes,
+}
+
+#[derive(Debug, Deserialize)]
+struct PagedMergedNodes {
+    nodes: Vec<MergedNode>,
+    #[serde(rename = "pageInfo")]
+    page_info: PageInfo,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct MergedNode {
     pub number: i64,
     pub title: String,
     pub url: String,
     #[serde(rename = "headRefName")]
     pub head_ref_name: Option<String>,
+    #[serde(rename = "baseRefName")]
+    pub base_ref_name: Option<String>,
     /// PR author; used by the reviewed-and-merged section (the Mine merged
     /// section ignores it, since those are all the viewer's own PRs).
     pub author: Option<Login>,
@@ -1821,17 +1856,16 @@ pub struct MergedNode {
     pub merged_at: Option<String>,
 }
 
-/// The recently-merged query; `first` is the page size (clamped 1..=100). Used
-/// for both the "my merged PRs" and "reviewed & merged" sections (only the
-/// search query differs).
+/// The recently-merged query; `first` is the page size (clamped 1..=100).
 pub fn merged_query(limit: usize) -> String {
     let first = limit.clamp(1, 100);
     format!(
-        r#"query($q: String!) {{
-  search(type: ISSUE, first: {first}, query: $q) {{
+        r#"query($q: String!, $after: String) {{
+  search(type: ISSUE, first: {first}, after: $after, query: $q) {{
+    pageInfo {{ hasNextPage endCursor }}
     nodes {{
       ... on PullRequest {{
-        number title url headRefName mergedAt author {{ login }}
+        number title url headRefName baseRefName mergedAt author {{ login }}
       }}
     }}
   }}
@@ -1853,13 +1887,60 @@ pub fn merged_search(repo: &Repo, me: &str, since: &str, base: &str) -> String {
 
 pub(crate) fn fetch_merged_with_errors(
     client: &Client,
-    query: &str,
-    limit: usize,
+    search: MergedSearch<'_>,
 ) -> Result<GraphqlData<Vec<MergedNode>>> {
-    let (data, errors): (MergedData, _) =
-        client.graphql_with_errors(&merged_query(limit), serde_json::json!({ "q": query }))?;
+    let (data, errors): (PagedMergedData, _) = client.graphql_with_errors(
+        &merged_query(search.limit),
+        serde_json::json!({ "q": search.query, "after": null }),
+    )?;
+    collect_merged_pages(
+        client,
+        search,
+        GraphqlData {
+            data: data.search,
+            errors,
+        },
+    )
+}
+
+fn collect_merged_pages(
+    client: &Client,
+    search: MergedSearch<'_>,
+    first_page: GraphqlData<PagedMergedNodes>,
+) -> Result<GraphqlData<Vec<MergedNode>>> {
+    let mut nodes = Vec::new();
+    let mut errors = first_page.errors;
+    let mut seen_cursors = HashSet::new();
+    let mut page = first_page.data;
+
+    loop {
+        for node in page.nodes {
+            if nodes.len() >= search.limit {
+                break;
+            }
+            if node.base_ref_name.as_deref() == Some(search.expected_base) {
+                nodes.push(node);
+            }
+        }
+        if nodes.len() >= search.limit {
+            break;
+        }
+        let Some(after) = page.page_info.next_cursor()? else {
+            break;
+        };
+        if !seen_cursors.insert(after.clone()) {
+            return Err(anyhow!("GraphQL pagination repeated cursor `{after}`"));
+        }
+        let (next_data, next_errors): (PagedMergedData, _) = client.graphql_with_errors(
+            &merged_query(100),
+            serde_json::json!({ "q": search.query, "after": after }),
+        )?;
+        errors.extend(next_errors);
+        page = next_data.search;
+    }
+
     Ok(GraphqlData {
-        data: data.search.nodes,
+        data: nodes,
         errors,
     })
 }
@@ -1873,12 +1954,12 @@ pub fn reviewed_merged_search(repo: &Repo, me: &str, since: &str) -> String {
     )
 }
 
-fn merged_alias(
+fn merged_alias_page<T: serde::de::DeserializeOwned>(
     data: &serde_json::Value,
     errors: &[GqlError],
     alias: &str,
     known_roots: &[&str],
-) -> Result<GraphqlData<Vec<MergedNode>>> {
+) -> Result<GraphqlData<T>> {
     let errors = alias_errors(errors, &[alias], known_roots);
     let search = data
         .get(alias)
@@ -1897,11 +1978,24 @@ fn merged_alias(
                 )
             }
         })?;
-    let search: MergedNodes = serde_json::from_value(search.clone())
+    let search: T = serde_json::from_value(search.clone())
         .with_context(|| format!("parsing `{alias}` merged search"))?;
     Ok(GraphqlData {
-        data: search.nodes,
+        data: search,
         errors,
+    })
+}
+
+fn merged_alias(
+    data: &serde_json::Value,
+    errors: &[GqlError],
+    alias: &str,
+    known_roots: &[&str],
+) -> Result<GraphqlData<Vec<MergedNode>>> {
+    let page = merged_alias_page::<MergedNodes>(data, errors, alias, known_roots)?;
+    Ok(GraphqlData {
+        data: page.data.nodes,
+        errors: page.errors,
     })
 }
 
@@ -2284,7 +2378,318 @@ mod tests {
         assert!(MINE_QUERY.contains("headRefName"));
         assert!(MINE_QUERY.contains("defaultBranchRef @include(if: $includeDefaultBranchRef)"));
         assert!(merged_query(20).contains("headRefName"));
+        assert!(merged_query(20).contains("baseRefName"));
+        assert!(merged_query(20).contains("$after: String"));
+        assert!(merged_query(20).contains("after: $after"));
+        assert!(merged_query(20).contains("pageInfo { hasNextPage endCursor }"));
+        assert!(MINE_QUERY.contains("baseRefName"));
+        assert!(MINE_QUERY.contains(
+            "mineMerged: search(type: ISSUE, first: $mergedLimit, query: $mineMerged) @include(if: $includeMineMerged) { pageInfo { hasNextPage endCursor } nodes { ...merged } }"
+        ));
+        assert!(WATCH_MINE_REVIEWS_QUERY.contains(
+            "mineMerged: search(type: ISSUE, first: $mergedLimit, query: $mineMerged) @include(if: $includeMineMerged) { pageInfo { hasNextPage endCursor } nodes { ...merged } }"
+        ));
         assert!(REVIEWS_QUERY.contains("headRefName"));
+        assert!(REVIEWS_QUERY.contains("baseRefName"));
+        assert!(
+            REVIEWS_QUERY.contains(
+                "reviewedMerged: search(type: ISSUE, first: $mergedLimit, query: $reviewedMerged) { nodes { ...merged } }"
+            )
+        );
+    }
+
+    fn merged_node_json(number: i64, base: Option<&str>) -> serde_json::Value {
+        let mut node = serde_json::json!({
+            "number": number,
+            "title": format!("PR {number}"),
+            "url": format!("https://github.com/o/r/pull/{number}"),
+            "headRefName": format!("branch-{number}"),
+            "mergedAt": format!("2026-12-10T00:00:{:02}Z", number),
+            "author": { "login": "me" },
+        });
+        if let Some(base) = base {
+            node["baseRefName"] = serde_json::json!(base);
+        }
+        node
+    }
+
+    #[test]
+    fn merged_fetch_filters_mixed_candidates_on_one_page_and_stops_at_limit() {
+        let (client, fake) = crate::github::fake::client([]);
+        fake.set_graphql_responder(|_| {
+            serde_json::json!({
+                "data": {
+                    "search": {
+                        "pageInfo": { "hasNextPage": true, "endCursor": "c1" },
+                        "nodes": [
+                            merged_node_json(44, Some("MAIN")),
+                            merged_node_json(43, Some("main")),
+                            merged_node_json(42, None),
+                            merged_node_json(41, Some("main")),
+                            merged_node_json(40, Some("main")),
+                        ],
+                    }
+                }
+            })
+            .to_string()
+        });
+
+        let result = fetch_merged_with_errors(
+            &client,
+            MergedSearch {
+                query: r#"repo:o/r is:pr is:merged author:me base:"main""#,
+                expected_base: "main",
+                limit: 2,
+            },
+        )
+        .unwrap();
+
+        let numbers: Vec<_> = result.data.iter().map(|node| node.number).collect();
+        assert_eq!(numbers, vec![43, 41]);
+        assert!(result.errors.is_empty());
+        assert_eq!(fake.requests().len(), 1);
+    }
+
+    #[test]
+    fn merged_fetch_paginates_continuations_with_first_100_until_limit() {
+        let (client, fake) = crate::github::fake::client([]);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_clone = std::sync::Arc::clone(&seen);
+        fake.set_graphql_responder(move |body| {
+            let query = body["query"].as_str().unwrap().to_string();
+            let q = body["variables"]["q"].as_str().unwrap().to_string();
+            let after = body["variables"]["after"].as_str().map(str::to_string);
+            seen_clone.lock().unwrap().push((query, q, after.clone()));
+            match after.as_deref() {
+                None => serde_json::json!({
+                    "data": {
+                        "search": {
+                            "pageInfo": { "hasNextPage": true, "endCursor": "c1" },
+                            "nodes": [
+                                merged_node_json(44, Some("MAIN")),
+                                merged_node_json(43, Some("main")),
+                            ],
+                        }
+                    }
+                }),
+                Some("c1") => serde_json::json!({
+                    "data": {
+                        "search": {
+                            "pageInfo": { "hasNextPage": true, "endCursor": "c2" },
+                            "nodes": [merged_node_json(42, Some("Main"))],
+                        }
+                    }
+                }),
+                Some("c2") => serde_json::json!({
+                    "data": {
+                        "search": {
+                            "pageInfo": { "hasNextPage": true, "endCursor": "c3" },
+                            "nodes": [
+                                merged_node_json(41, Some("main")),
+                                merged_node_json(40, Some("main")),
+                            ],
+                        }
+                    }
+                }),
+                other => panic!("unexpected cursor: {other:?}"),
+            }
+            .to_string()
+        });
+
+        let search_q = r#"repo:o/r is:pr is:merged author:me base:"main""#;
+        let result = fetch_merged_with_errors(
+            &client,
+            MergedSearch {
+                query: search_q,
+                expected_base: "main",
+                limit: 2,
+            },
+        )
+        .unwrap();
+
+        let numbers: Vec<_> = result.data.iter().map(|node| node.number).collect();
+        assert_eq!(numbers, vec![43, 41]);
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(calls[0].0.contains("first: 2,"));
+        assert_eq!(calls[0].1, search_q);
+        assert_eq!(calls[0].2, None);
+        assert!(calls[1].0.contains("first: 100,"));
+        assert_eq!(calls[1].1, search_q);
+        assert_eq!(calls[1].2.as_deref(), Some("c1"));
+        assert!(calls[2].0.contains("first: 100,"));
+        assert_eq!(calls[2].1, search_q);
+        assert_eq!(calls[2].2.as_deref(), Some("c2"));
+    }
+
+    #[test]
+    fn merged_fetch_exhausts_pages_with_zero_or_fewer_matches() {
+        let (client, fake) = crate::github::fake::client([]);
+        fake.set_graphql_responder(|body| {
+            match body["variables"]["after"].as_str() {
+                None => serde_json::json!({
+                    "data": {
+                        "search": {
+                            "pageInfo": { "hasNextPage": true, "endCursor": "c1" },
+                            "nodes": [merged_node_json(42, Some("MAIN"))],
+                        }
+                    }
+                }),
+                Some("c1") => serde_json::json!({
+                    "data": {
+                        "search": {
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [merged_node_json(41, Some("Main"))],
+                        }
+                    }
+                }),
+                other => panic!("unexpected cursor: {other:?}"),
+            }
+            .to_string()
+        });
+
+        let result = fetch_merged_with_errors(
+            &client,
+            MergedSearch {
+                query: r#"repo:o/r is:pr is:merged author:me base:"main""#,
+                expected_base: "main",
+                limit: 2,
+            },
+        )
+        .unwrap();
+
+        assert!(result.data.is_empty());
+        assert!(result.errors.is_empty());
+        assert_eq!(fake.requests().len(), 2);
+    }
+
+    #[test]
+    fn merged_fetch_limit_zero_stops_after_one_request() {
+        let (client, fake) = crate::github::fake::client([]);
+        fake.set_graphql_responder(|body| {
+            assert!(body["query"].as_str().unwrap().contains("first: 1,"));
+            assert!(body["variables"]["after"].is_null());
+            serde_json::json!({
+                "data": {
+                    "search": {
+                        "pageInfo": { "hasNextPage": true, "endCursor": "c1" },
+                        "nodes": [merged_node_json(41, Some("main"))],
+                    }
+                }
+            })
+            .to_string()
+        });
+
+        let result = fetch_merged_with_errors(
+            &client,
+            MergedSearch {
+                query: r#"repo:o/r is:pr is:merged author:me base:"main""#,
+                expected_base: "main",
+                limit: 0,
+            },
+        )
+        .unwrap();
+
+        assert!(result.data.is_empty());
+        assert_eq!(fake.requests().len(), 1);
+    }
+
+    #[test]
+    fn merged_fetch_errors_on_missing_or_repeated_end_cursor() {
+        let (client, fake) = crate::github::fake::client([]);
+        fake.set_graphql_responder(|_| {
+            serde_json::json!({
+                "data": {
+                    "search": {
+                        "pageInfo": { "hasNextPage": true, "endCursor": null },
+                        "nodes": [merged_node_json(42, Some("MAIN"))],
+                    }
+                }
+            })
+            .to_string()
+        });
+
+        let err = fetch_merged_with_errors(
+            &client,
+            MergedSearch {
+                query: r#"repo:o/r is:pr is:merged author:me base:"main""#,
+                expected_base: "main",
+                limit: 1,
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("end cursor"), "{err:#}");
+
+        let (client, fake) = crate::github::fake::client([]);
+        fake.set_graphql_responder(|_| {
+            serde_json::json!({
+                "data": {
+                    "search": {
+                        "pageInfo": { "hasNextPage": true, "endCursor": "c1" },
+                        "nodes": [merged_node_json(42, Some("MAIN"))],
+                    }
+                }
+            })
+            .to_string()
+        });
+
+        let err = fetch_merged_with_errors(
+            &client,
+            MergedSearch {
+                query: r#"repo:o/r is:pr is:merged author:me base:"main""#,
+                expected_base: "main",
+                limit: 1,
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("repeated cursor"), "{err:#}");
+        assert_eq!(fake.requests().len(), 2);
+    }
+
+    #[test]
+    fn merged_fetch_preserves_partial_graphql_errors_across_pages() {
+        let (client, fake) = crate::github::fake::client([]);
+        fake.set_graphql_responder(|body| {
+            match body["variables"]["after"].as_str() {
+                None => serde_json::json!({
+                    "data": {
+                        "search": {
+                            "pageInfo": { "hasNextPage": true, "endCursor": "c1" },
+                            "nodes": [merged_node_json(42, Some("MAIN"))],
+                        }
+                    },
+                    "errors": [{ "message": "page 1 partial", "path": ["search"] }]
+                }),
+                Some("c1") => serde_json::json!({
+                    "data": {
+                        "search": {
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [merged_node_json(41, Some("main"))],
+                        }
+                    },
+                    "errors": [{ "message": "page 2 partial", "path": ["search"] }]
+                }),
+                other => panic!("unexpected cursor: {other:?}"),
+            }
+            .to_string()
+        });
+
+        let result = fetch_merged_with_errors(
+            &client,
+            MergedSearch {
+                query: r#"repo:o/r is:pr is:merged author:me base:"main""#,
+                expected_base: "main",
+                limit: 1,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            result.data.iter().map(|n| n.number).collect::<Vec<_>>(),
+            vec![41]
+        );
+        let messages: Vec<_> = result.errors.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(messages, vec!["page 1 partial", "page 2 partial"]);
     }
 
     #[test]

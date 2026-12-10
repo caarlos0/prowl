@@ -238,8 +238,28 @@ struct FetchedReviewSections {
 struct PrSectionsToFetch<'a> {
     mine: bool,
     queue: bool,
-    merged: Option<&'a str>,
+    merged: Option<model::MergedSearch<'a>>,
     reviews: bool,
+}
+
+impl<'a> PrSectionsToFetch<'a> {
+    fn for_due(
+        cli: &Cli,
+        due: Due,
+        merged_query: Option<&'a str>,
+        default_branch: Option<&'a str>,
+    ) -> Self {
+        Self {
+            mine: due.mine && cli.show_mine(),
+            queue: due.mine && cli.show_queue(),
+            merged: merged_query
+                .zip(default_branch)
+                .map(|(query, expected_base)| {
+                    model::MergedSearch::new(query, expected_base, cli.merged_limit)
+                }),
+            reviews: due.reviews,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -816,15 +836,9 @@ fn fetch_scheduled_with_context_memo(
     }
 
     let merged_query = default_branch.filter(|_| merged_due).map(|branch| {
-        let since = timefmt::since_date(&cli.merged_window);
-        model::merged_search(repo, me, &since, branch)
+        model::merged_search(repo, me, &timefmt::since_date(&cli.merged_window), branch)
     });
-    let requested = PrSectionsToFetch {
-        mine: due.mine && cli.show_mine(),
-        queue: due.mine && cli.show_queue(),
-        merged: merged_query.as_deref(),
-        reviews: due.reviews,
-    };
+    let requested = PrSectionsToFetch::for_due(cli, due, merged_query.as_deref(), default_branch);
     let (fetched_reviews, mine_sections) = fetch_pr_sections(
         cli,
         client,
@@ -959,7 +973,7 @@ fn fetch_mine_sections(
         }),
         merged: sections
             .merged
-            .map(|query| model::fetch_merged_with_errors(client, query, cli.merged_limit)),
+            .map(|search| model::fetch_merged_with_errors(client, search)),
     };
     map_mine_section_results(cli, me, fetched, issues)
 }
@@ -986,7 +1000,7 @@ fn fetch_combined_mine_sections(
             required_only: cli.required,
             include_mine: sections.mine,
             include_queue: sections.queue,
-            merged: sections.merged.map(|query| (query, cli.merged_limit)),
+            merged: sections.merged,
         },
         memo,
     ) {
@@ -1254,7 +1268,7 @@ fn fetch_mine_reviews_sections(
             no_draft: cli.no_draft,
             include_mine: sections.mine,
             include_queue: sections.queue,
-            mine_merged_query: sections.merged,
+            mine_merged: sections.merged,
         },
         memo,
     ) {
@@ -5767,6 +5781,7 @@ mod tests {
                     "number": n,
                     "title": format!("PR {n}"),
                     "url": format!("https://github.com/o/r/pull/{n}"),
+                    "baseRefName": "main",
                     "mergedAt": format!("2026-01-0{n}T00:00:00Z"),
                     "isDraft": false,
                     "reviewThreads": { "totalCount": 0, "nodes": [] },
@@ -5781,7 +5796,7 @@ mod tests {
             "requested": { "issueCount": nodes.len(), "nodes": nodes },
             "reviewed": { "issueCount": 0, "nodes": [] },
             "reviewedMerged": { "nodes": nodes },
-            "mineMerged": { "nodes": nodes },
+            "mineMerged": { "nodes": nodes, "pageInfo": { "hasNextPage": false, "endCursor": null } },
         }});
         (GRAPHQL.to_string(), data.to_string())
     }
@@ -5808,15 +5823,16 @@ mod tests {
             {
                 let filtered = query.contains(r#"base:"release/stable""#);
                 let mut nodes = Vec::new();
-                for (number, title) in [
-                    (42, "fix: patch the legacy branch"),
-                    (41, "feat: ship to the default branch"),
+                for (number, title, base) in [
+                    (42, "fix: patch the legacy branch", "legacy"),
+                    (41, "feat: ship to the default branch", "release/stable"),
                 ] {
                     if !filtered || number == 41 {
                         nodes.push(serde_json::json!({
                             "number": number,
                             "title": title,
                             "url": format!("https://github.com/o/r/pull/{number}"),
+                            "baseRefName": base,
                             "mergedAt": format!("2026-12-10T00:00:{:02}Z", number - 40),
                         }));
                     }
@@ -5867,6 +5883,213 @@ mod tests {
                 1
             );
         }
+    }
+
+    fn case_variant_merged_server(
+        seen_continuations: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> (Client, github::fake::Fake) {
+        let (client, fake) = github::fake::client([
+            (
+                "GET /repos/o/r".into(),
+                r#"{"default_branch":"main"}"#.into(),
+            ),
+            (RELEASES.into(), "[]".into()),
+        ]);
+        let empty: serde_json::Value = serde_json::from_str(&graphql(&[]).1).unwrap();
+        fake.set_graphql_responder(move |body| {
+            let vars = &body["variables"];
+            let query_text = body["query"].as_str().unwrap();
+            let mut answer = empty.clone();
+            if vars["reviewedMerged"].is_string() {
+                assert!(!vars["reviewedMerged"].as_str().unwrap().contains("base:"));
+                answer["data"]["reviewedMerged"] = serde_json::json!({
+                    "nodes": [{
+                        "number": 99,
+                        "title": "feat: reviewed on uppercase base",
+                        "url": "https://github.com/o/r/pull/99",
+                        "baseRefName": "MAIN",
+                        "mergedAt": "2026-12-10T00:00:05Z",
+                        "author": { "login": "erin" },
+                    }]
+                });
+            }
+            let (alias, search_q) = if vars["includeMineMerged"] == true {
+                ("mineMerged", vars["mineMerged"].as_str().unwrap())
+            } else {
+                ("search", vars["q"].as_str().unwrap())
+            };
+            if search_q.contains("is:merged") {
+                assert!(search_q.contains(r#"base:"main""#));
+                match vars["after"].as_str() {
+                    None => {
+                        answer["data"][alias] = serde_json::json!({
+                            "pageInfo": { "hasNextPage": true, "endCursor": "c1" },
+                            "nodes": [{
+                                "number": 42,
+                                "title": "fix: merged into MAIN",
+                                "url": "https://github.com/o/r/pull/42",
+                                "baseRefName": "MAIN",
+                                "mergedAt": "2026-12-10T00:00:02Z",
+                            }],
+                        });
+                    }
+                    Some("c1") => {
+                        seen_continuations
+                            .lock()
+                            .unwrap()
+                            .push(query_text.to_string());
+                        answer["data"][alias] = serde_json::json!({
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [{
+                                "number": 41,
+                                "title": "feat: merged into main",
+                                "url": "https://github.com/o/r/pull/41",
+                                "baseRefName": "main",
+                                "mergedAt": "2026-12-10T00:00:01Z",
+                            }],
+                        });
+                    }
+                    other => panic!("unexpected cursor: {other:?}"),
+                }
+            }
+            answer.to_string()
+        });
+        (client, fake)
+    }
+
+    #[test]
+    fn mine_merged_filters_case_variant_base_ref_and_paginates_at_limit_one() {
+        let repo = Repo::parse("o/r").unwrap();
+        for (sections, watch) in [
+            ("merged", false),
+            ("mine,merged", false),
+            ("queue,merged", false),
+            ("merged", true),
+        ] {
+            let cli =
+                Cli::try_parse_from(["prowl", "--only", sections, "--merged-limit", "1"]).unwrap();
+            let seen_continuations = std::sync::Arc::default();
+            let (client, fake) =
+                case_variant_merged_server(std::sync::Arc::clone(&seen_continuations));
+            let mut branch = None;
+            let outcome = fetch(&cli, &client, &repo, "me", &mut branch, true, watch);
+            assert!(
+                outcome.issues.is_empty(),
+                "{sections}, watch={watch}: {:?}",
+                outcome.issues
+            );
+            let [merged] = outcome.sections.merged.as_deref().unwrap() else {
+                panic!("expected exactly one merged PR for {sections}, watch={watch}");
+            };
+            assert_eq!(merged.number, 41, "{sections}, watch={watch}");
+            let continuations = seen_continuations.lock().unwrap();
+            assert_eq!(continuations.len(), 1, "{sections}, watch={watch}");
+            assert!(continuations[0].contains("first: 100,"));
+            assert_eq!(
+                fake.requests()
+                    .iter()
+                    .filter(|r| r.as_str() == GRAPHQL)
+                    .count(),
+                2,
+                "{sections}, watch={watch}"
+            );
+            if watch {
+                let reviewed = outcome.sections.reviewed_merged.as_deref().unwrap();
+                assert_eq!(reviewed.len(), 1);
+                assert_eq!(reviewed[0].number, 99);
+            }
+        }
+    }
+
+    #[test]
+    fn batched_merged_continuation_error_keeps_sibling_sections_and_stale_merged_rows() {
+        let cli = Cli::try_parse_from(["prowl", "--merged-limit", "1"]).unwrap();
+        let repo = Repo::parse("o/r").unwrap();
+        let (client, fake) = github::fake::client([
+            (
+                "GET /repos/o/r".into(),
+                r#"{"default_branch":"main"}"#.into(),
+            ),
+            (RELEASES.into(), "[]".into()),
+        ]);
+        let base_resp: serde_json::Value = serde_json::from_str(&graphql(&[10]).1).unwrap();
+        let fail_continuation = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_flag = std::sync::Arc::clone(&fail_continuation);
+        fake.set_graphql_responder(move |body| {
+            if body["variables"]["after"].as_str() == Some("c1") {
+                return serde_json::json!({
+                    "data": null,
+                    "errors": [{ "message": "continuation boom" }]
+                })
+                .to_string();
+            }
+            let mut answer = base_resp.clone();
+            answer["data"]["mineMerged"] = if fail_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                serde_json::json!({
+                    "pageInfo": { "hasNextPage": true, "endCursor": "c1" },
+                    "nodes": [{
+                        "number": 42, "title": "case-variant PR",
+                        "url": "https://github.com/o/r/pull/42", "baseRefName": "MAIN",
+                        "mergedAt": "2026-12-10T00:00:02Z",
+                    }],
+                })
+            } else {
+                serde_json::json!({
+                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                    "nodes": [{
+                        "number": 41, "title": "default-branch PR",
+                        "url": "https://github.com/o/r/pull/41", "baseRefName": "main",
+                        "mergedAt": "2026-12-10T00:00:01Z",
+                    }],
+                })
+            };
+            answer.to_string()
+        });
+
+        let mut branch = Some("main".to_string());
+        let mut releases = None;
+        let due = Due {
+            mine: true,
+            reviews: true,
+            shipments: false,
+        };
+        let first = fetch_scheduled_with_context_memo(
+            &cli,
+            &client,
+            &repo,
+            "me",
+            &mut branch,
+            &mut releases,
+            due,
+            None,
+        );
+        assert!(first.issues.is_empty(), "{:?}", first.issues);
+        assert_eq!(first.sections.merged.as_deref().unwrap()[0].number, 41);
+
+        fail_continuation.store(true, std::sync::atomic::Ordering::SeqCst);
+        let second = fetch_scheduled_with_context_memo(
+            &cli,
+            &client,
+            &repo,
+            "me",
+            &mut branch,
+            &mut releases,
+            due,
+            None,
+        );
+        assert_eq!(second.sections.prs.as_deref().unwrap()[0].number, 10);
+        assert_eq!(
+            second.sections.reviewed_merged.as_deref().unwrap()[0].number,
+            10
+        );
+        assert!(second.sections.merged.is_none());
+        assert_eq!(second.issues.len(), 1);
+        assert_eq!(second.issues[0].scope, FetchScope::Merged);
+
+        let merged = second.merge(Some(first.sections), Vec::new(), due);
+        let stale = merged.sections.merged.as_deref().unwrap();
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].number, 41);
     }
 
     /// Releases v2 and v1: PR 3 is unreleased, PR 2 shipped in v2, PR 1 in v1.
@@ -6048,7 +6271,10 @@ mod tests {
                 response["data"]["requested"] = serde_json::json!({ "issueCount": 0, "nodes": [] });
                 response["data"]["reviewed"] = serde_json::json!({ "issueCount": 0, "nodes": [] });
                 response["data"]["reviewedMerged"] = serde_json::json!({ "nodes": [] });
-                response["data"]["mineMerged"] = serde_json::json!({ "nodes": [] });
+                response["data"]["mineMerged"] = serde_json::json!({
+                    "nodes": [],
+                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                });
             }
             response.to_string()
         });
@@ -8197,9 +8423,7 @@ mod tests {
                 "GET /repos/o/r".to_string(),
                 r#"{"default_branch":"trunk"}"#.to_string(),
             ));
-            for (route, _) in &mut routes {
-                *route = route.replace("...main", "...trunk");
-            }
+            retarget_trunk(&mut routes);
             let (client, fake) = github::fake::client(routes);
             let me = client.me().unwrap();
             let mut branch = None;
@@ -8766,11 +8990,21 @@ mod tests {
         }
     }
 
+    fn retarget_trunk(routes: &mut [(String, String)]) {
+        for (route, body) in routes {
+            *route = route.replace("...main", "...trunk");
+            if route == GRAPHQL {
+                *body = body.replace(r#""baseRefName":"main""#, r#""baseRefName":"trunk""#);
+            }
+        }
+    }
+
     #[test]
     fn failed_default_branch_lookup_retries_without_guessing() {
         let cli = Cli::try_parse_from(["prowl"]).unwrap();
         let repo = Repo::parse("o/r").unwrap();
         let mut routes = tagged();
+        retarget_trunk(&mut routes);
         routes.push((
             "GET /repos/o/r".to_string(),
             r#"{"default_branch":"trunk"}"#.to_string(),
