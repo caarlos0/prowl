@@ -29,6 +29,7 @@ pub mod cache;
 pub mod changes;
 pub mod cli;
 pub mod clipboard;
+mod cmd;
 pub mod commits;
 mod config;
 pub mod github;

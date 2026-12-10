@@ -2,7 +2,8 @@ use super::*;
 use std::io::Read;
 use std::os::fd::FromRawFd;
 use std::os::unix::ffi::OsStringExt;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
+use uncurses::ansi::program_resume::TOKEN_ENV;
 use uncurses::event::{Key, Mouse};
 
 const TOKEN: &str = "test-resume-token-123456789";
@@ -140,7 +141,7 @@ fn child_output(case: &str) -> String {
     let mut master = unsafe { std::fs::File::from_raw_fd(master) };
     // SAFETY: this is the owned slave descriptor returned by openpty.
     let slave = unsafe { std::fs::File::from_raw_fd(slave) };
-    let mut command = Command::new(std::env::current_exe().unwrap());
+    let mut command = crate::cmd::command(std::env::current_exe().unwrap());
     command
         .args(["--exact", "resume_tests::lifecycle", "--nocapture"])
         .env("PROWL_RESUME_TEST", case)
@@ -149,16 +150,16 @@ fn child_output(case: &str) -> String {
         .stderr(Stdio::from(slave));
     match case {
         "no-token" => {
-            command.env_remove("OSC7577_TOKEN");
+            command.env_remove(TOKEN_ENV);
         }
         "bad-token" => {
-            command.env("OSC7577_TOKEN", "short");
+            command.env(TOKEN_ENV, "short");
         }
         "bad-token-utf8" => {
-            command.env("OSC7577_TOKEN", std::ffi::OsString::from_vec(vec![0xff]));
+            command.env(TOKEN_ENV, std::ffi::OsString::from_vec(vec![0xff]));
         }
         _ => {
-            command.env("OSC7577_TOKEN", TOKEN);
+            command.env(TOKEN_ENV, TOKEN);
         }
     }
     if matches!(case, "apple-color" | "once-apple-color") {

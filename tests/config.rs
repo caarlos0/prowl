@@ -2,6 +2,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[allow(clippy::disallowed_methods)]
+fn prowl_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_prowl"));
+    command.env_remove(uncurses::ansi::program_resume::TOKEN_ENV);
+    command
+}
+
 struct ConfigDir(PathBuf);
 
 impl ConfigDir {
@@ -25,7 +32,7 @@ impl ConfigDir {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_prowl"));
+        let mut command = prowl_command();
         command
             .env("XDG_CONFIG_HOME", &self.0)
             .env("HOME", &self.0)
@@ -61,7 +68,7 @@ fn missing_config_keeps_normal_startup() {
 fn startup_uses_saved_defaults_and_cli_overrides() {
     let dir = ConfigDir::new();
     dir.write("prowl/config", "repo saved-repo\nbell false\n");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_prowl"));
+    let mut command = prowl_command();
     command
         .env("XDG_CONFIG_HOME", &dir.0)
         .env("PROWL_TOKEN", "config-test-token")
