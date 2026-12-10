@@ -116,7 +116,15 @@ fn write_atomic_with_counter(path: &Path, bytes: &[u8], counter: &AtomicU64) -> 
     fs::create_dir_all(dir)?;
 
     let (tmp_path, mut file) = create_temp_file(dir, counter)?;
-    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+    let write_result = (|| -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
     drop(file);
 
     if let Err(err) = write_result {
@@ -684,6 +692,41 @@ mod tests {
             fs::metadata(&target).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        assert_eq!(dir_entries(dir.path()), vec!["owner_repo.json"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_enforces_0600_under_restrictive_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        if let Some(target) = std::env::var_os("PROWL_TEST_UMASK_TARGET") {
+            write_atomic(Path::new(&target), b"under-restrictive-umask").unwrap();
+            return;
+        }
+
+        let dir = TestTempDir::new();
+        let target = dir.path().join("owner_repo.json");
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg("umask 0477 && exec \"$1\" --exact cache::tests::write_atomic_enforces_0600_under_restrictive_umask")
+            .arg("sh")
+            .arg(std::env::current_exe().unwrap())
+            .env("PROWL_TEST_UMASK_TARGET", &target)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"under-restrictive-umask");
         assert_eq!(dir_entries(dir.path()), vec!["owner_repo.json"]);
     }
 
