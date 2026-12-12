@@ -7,8 +7,9 @@
 use crate::paths;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::time::{Duration, Instant};
+use uncurses::ansi::clipboard::{SYSTEM_CLIPBOARD, write_set_clipboard};
 use uncurses::color::Profile;
 use uncurses::style::Style;
 use uncurses::terminal::ProcessEnv;
@@ -76,21 +77,36 @@ fn verification_link(uri: &str, profile: Profile) -> String {
     format!("\x1b]8;;{uri}\x1b\\{style}{uri}{style:#}\x1b]8;;\x1b\\")
 }
 
-fn device_flow() -> Result<String> {
-    let dc = request_device_code()?;
-    let stderr = std::io::stderr();
-    let profile = if stderr.is_terminal() {
+/// Print the authorization prompt. On a terminal, also put the code on the
+/// clipboard with OSC 52; the terminal may drop it silently, so the code is
+/// always printed too.
+fn write_prompt<W: Write>(w: &mut W, dc: &DeviceCode, terminal: bool) -> std::io::Result<()> {
+    let profile = if terminal {
         Profile::detect_from(&ProcessEnv, true)
     } else {
         Profile::Disabled
     };
     let link = verification_link(&dc.verification_uri, profile);
-    eprintln!();
-    eprintln!("  Authorize prowl:");
-    eprintln!("    1. open {link}");
-    eprintln!("    2. enter the code:  {}", dc.user_code);
-    eprintln!();
-    eprintln!("  Waiting for authorization...");
+    let copied = if terminal {
+        write_set_clipboard(w, SYSTEM_CLIPBOARD, dc.user_code.as_bytes())?;
+        " (copied to clipboard)"
+    } else {
+        ""
+    };
+    writeln!(w)?;
+    writeln!(w, "  Authorize prowl:")?;
+    writeln!(w, "    1. open {link}")?;
+    writeln!(w, "    2. enter the code:  {}{copied}", dc.user_code)?;
+    writeln!(w)?;
+    writeln!(w, "  Waiting for authorization...")?;
+    w.flush()
+}
+
+fn device_flow() -> Result<String> {
+    let dc = request_device_code()?;
+    let stderr = std::io::stderr();
+    let terminal = stderr.is_terminal();
+    write_prompt(&mut stderr.lock(), &dc, terminal).context("printing the login prompt")?;
     poll_for_token(&dc)
 }
 
@@ -219,5 +235,34 @@ mod tests {
         let link = verification_link("https://example.com", Profile::Ansi);
         assert!(link.contains("\x1b["));
         assert!(link.contains("\x1b]8;"));
+    }
+
+    fn device_code() -> DeviceCode {
+        DeviceCode {
+            device_code: String::new(),
+            user_code: "ABCD-1234".to_string(),
+            verification_uri: "https://github.com/login/device".to_string(),
+            expires_in: 0,
+            interval: 0,
+        }
+    }
+
+    #[test]
+    fn prompt_copies_the_code_on_a_terminal() {
+        let mut out = Vec::new();
+        write_prompt(&mut out, &device_code(), true).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        // "ABCD-1234" in base64.
+        assert!(out.starts_with("\x1b]52;c;QUJDRC0xMjM0\x07"));
+        assert!(out.contains("ABCD-1234 (copied to clipboard)"));
+    }
+
+    #[test]
+    fn prompt_does_not_copy_when_not_a_terminal() {
+        let mut out = Vec::new();
+        write_prompt(&mut out, &device_code(), false).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(!out.contains("\x1b]52;"));
+        assert!(out.contains("enter the code:  ABCD-1234\n"));
     }
 }

@@ -77,6 +77,8 @@ prowl looks for a token in this order:
 4. The OAuth device flow
 
 `prowl --login` forces the device flow and stores the new token.
+On a terminal, the device flow also copies the code to the clipboard with
+OSC 52. The terminal must support OSC 52.
 
 ## Views
 
