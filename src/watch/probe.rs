@@ -5,7 +5,8 @@ use uncurses::buffer::Bounded;
 use uncurses::color::Profile;
 use uncurses::event::Event;
 use uncurses::layout::Position;
-use uncurses::program::{Capabilities, Probe, Program};
+use uncurses::probe::{Capabilities, Probe};
+use uncurses::program::Program;
 use uncurses::terminal::{Stdin, Stdout};
 
 /// How long teardown waits for unread probe replies, so they do not reach the
